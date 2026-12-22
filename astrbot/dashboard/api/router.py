@@ -10,6 +10,7 @@ from .chat import router as chat_router
 from .chat_projects import router as chat_projects_router
 from .config_profiles import router as config_profiles_router
 from .conversations import router as conversations_router
+from .commerce_api import router as commerce_api_router
 from .cron import router as cron_router
 from .extensions import router as extensions_router
 from .files import router as files_router
@@ -45,6 +46,7 @@ def build_api_router() -> APIRouter:
     router.include_router(chat_router)
     router.include_router(chat_projects_router)
     router.include_router(conversations_router)
+    router.include_router(commerce_api_router)
     router.include_router(cron_router)
     router.include_router(files_router)
     router.include_router(knowledge_bases_router)

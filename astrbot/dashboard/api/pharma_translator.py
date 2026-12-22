@@ -74,6 +74,9 @@ class CompetitorScanRequest(BaseModel):
     brands: list[str] = Field(default_factory=list, max_length=10)
     urls: list[str] = Field(default_factory=list, max_length=20)
     per_keyword: int = Field(default=20, ge=1, le=50)
+    social_count: int = Field(default=100, ge=1, le=500)
+    ecommerce_count: int = Field(default=10, ge=1, le=10)
+    one_click_supplement: bool = False
 
 
 class CompetitorAnalyzeRequest(BaseModel):
@@ -134,7 +137,15 @@ class ComplianceAiAskRequest(BaseModel):
 
 
 def get_service(request: Request) -> PharmaTranslatorService:
-    return request.app.state.services.pharma_translator
+    services = request.app.state.services
+    service = services.pharma_translator
+    shared_commerce_api = getattr(services, "commerce_api", None)
+    if shared_commerce_api is not None:
+        # Keep capability checks and collection on the exact credential store
+        # used by /commerce-api/config, even if a legacy service was built
+        # before the shared dependency was wired into the application.
+        service.commerce_api = shared_commerce_api
+    return service
 
 
 async def require_pharma_scope(request: Request) -> AuthContext:
@@ -247,7 +258,7 @@ async def apply_workflow_action(
     service: PharmaTranslatorService = Depends(get_service),
 ):
     try:
-        # 场景/内容生成、合规扫描为同步 CPU 重活，放线程池避免卡死事件循环
+        # 内容生成、合规扫描为同步 CPU 重活，放线程池避免卡死事件循环
         result = await asyncio.to_thread(
             service.workflow_action,
             username=auth.username,
@@ -497,8 +508,16 @@ async def remove_user_voice(
 @router.get("/competitor/capabilities")
 async def competitor_capabilities(
     auth: AuthContext = Depends(require_pharma_scope),
+    service: PharmaTranslatorService = Depends(get_service),
 ):
-    return ok(pharma_competitor.capabilities())
+    config = service.commerce_api.public_config()
+    return ok(
+        pharma_competitor.capabilities(
+            just_api_configured=bool(config.get("just_api_key_set")),
+            tik_api_configured=bool(config.get("tik_api_key_set")),
+            tikhub_key_configured=bool(config.get("tikhub_api_key_set")),
+        )
+    )
 
 
 @router.post("/projects/{project_id}/competitor/scan")
@@ -519,6 +538,9 @@ async def scan_competitors(
                 brands=payload.brands,
                 urls=payload.urls,
                 per_keyword=payload.per_keyword,
+                social_count=payload.social_count,
+                ecommerce_count=payload.ecommerce_count,
+                one_click_supplement=payload.one_click_supplement,
             )
         )
     except PharmaTranslatorError as exc:
@@ -541,6 +563,65 @@ async def analyze_competitors(
                     project_id,
                     our_price=payload.our_price if payload else None,
                 )
+            )
+        )
+    except PharmaTranslatorError as exc:
+        raise _translate_error(exc) from exc
+
+
+@router.post("/projects/{project_id}/scenes/generate")
+async def generate_scene_candidates(
+    project_id: str,
+    auth: AuthContext = Depends(require_pharma_scope),
+    service: PharmaTranslatorService = Depends(get_service),
+):
+    """基于竞品扫描结果生成 8—12 个可复核场景候选。"""
+    try:
+        return ok(
+            await asyncio.to_thread(
+                service.generate_scene_candidates, auth.username, project_id
+            )
+        )
+    except PharmaTranslatorError as exc:
+        raise _translate_error(exc) from exc
+
+
+@router.post("/projects/{project_id}/scenes/selection")
+async def update_scene_selection(
+    project_id: str,
+    payload: dict[str, Any],
+    auth: AuthContext = Depends(require_pharma_scope),
+    service: PharmaTranslatorService = Depends(get_service),
+):
+    try:
+        return ok(
+            await asyncio.to_thread(
+                service.update_scene_selection,
+                auth.username,
+                project_id,
+                payload,
+            )
+        )
+    except PharmaTranslatorError as exc:
+        raise _translate_error(exc) from exc
+
+
+@router.post("/projects/{project_id}/scenes/confirm")
+async def confirm_scene_candidates(
+    project_id: str,
+    payload: dict[str, Any] | None = None,
+    auth: AuthContext = Depends(require_pharma_scope),
+    service: PharmaTranslatorService = Depends(get_service),
+):
+    try:
+        return ok(
+            await asyncio.to_thread(
+                service.workflow_action,
+                username=auth.username,
+                project_id=project_id,
+                action="confirm_scenes",
+                payload=payload or {},
+                comment="",
             )
         )
     except PharmaTranslatorError as exc:
@@ -745,6 +826,31 @@ async def run_compliance_filter(
     except PharmaTranslatorError as exc:
         raise _translate_error(exc) from exc
     return ok(result)
+
+
+@router.get("/projects/{project_id}/scene-content-links")
+async def scene_content_links(
+    project_id: str,
+    scene_id: str = "",
+    content_id: str = "",
+    q: str = "",
+    auth: AuthContext = Depends(require_pharma_scope),
+    service: PharmaTranslatorService = Depends(get_service),
+):
+    """双向检索场景与内容，支持从场景找内容、从内容回溯场景和关键词搜索。"""
+    try:
+        return ok(
+            await asyncio.to_thread(
+                service.find_scene_content_links,
+                auth.username,
+                project_id,
+                scene_id=scene_id,
+                content_id=content_id,
+                query=q,
+            )
+        )
+    except PharmaTranslatorError as exc:
+        raise _translate_error(exc) from exc
 
 
 @router.post("/projects/{project_id}/compliance/review")

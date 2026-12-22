@@ -4,6 +4,7 @@ import inspect
 import json
 import random
 import re
+import uuid
 from collections.abc import AsyncGenerator
 from typing import Any, Literal
 
@@ -510,15 +511,27 @@ class ProviderOpenAIOfficial(Provider):
                 continue
             role = msg.get("role")
             if role == "assistant" and msg.get("tool_calls"):
-                pending_tool_call_ids = {
-                    tc["id"]
+                # Never match two missing or blank IDs in saved history.
+                calls = [
+                    tc
                     for tc in msg["tool_calls"]
-                    if isinstance(tc, dict) and "id" in tc
-                }
+                    if isinstance(tc, dict)
+                    and isinstance(tc.get("id"), str)
+                    and tc["id"].strip()
+                ]
+                pending_tool_call_ids = {tc["id"] for tc in calls}
+                if not calls and _is_empty(msg.get("content")):
+                    continue
+                msg = {**msg, "tool_calls": calls}
+                if not calls:
+                    del msg["tool_calls"]
                 final.append(msg)
             elif role == "tool":
                 tool_call_id = msg.get("tool_call_id")
-                if tool_call_id in pending_tool_call_ids:
+                if (
+                    isinstance(tool_call_id, str)
+                    and tool_call_id in pending_tool_call_ids
+                ):
                     final.append(msg)
                     pending_tool_call_ids.remove(tool_call_id)
                 else:
@@ -903,12 +916,15 @@ class ProviderOpenAIOfficial(Provider):
                         args = {}
                     args_ls.append(args)
                     func_name_ls.append(tool_call.function.name)
-                    tool_call_ids.append(tool_call.id)
+                    call_id = getattr(tool_call, "id", None)
+                    if not isinstance(call_id, str) or not call_id.strip():
+                        call_id = f"call_{uuid.uuid4().hex}"
+                    tool_call_ids.append(call_id)
 
                     # gemini-2.5 / gemini-3 series extra_content handling
                     extra_content = getattr(tool_call, "extra_content", None)
                     if extra_content is not None:
-                        tool_call_extra_content_dict[tool_call.id] = extra_content
+                        tool_call_extra_content_dict[call_id] = extra_content
 
             llm_response.role = "tool"
             llm_response.tools_call_args = args_ls

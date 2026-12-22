@@ -133,6 +133,10 @@ const MainRoutes = {
       path: '/pharma-translator',
       component: () => import('@/views/PharmaTranslatorPage.vue')
     },
+    {
+      path: '/commerce-api',
+      redirect: '/config'
+    },
 
     // 旧版本的知识库路由
     {

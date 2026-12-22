@@ -113,60 +113,116 @@ export interface PharmaSafetyConstraint {
   confirmed?: boolean;
 }
 
-export interface PharmaSceneLinkedClaim {
-  claim_id: string;
-  claim_no: string;
-  text: string;
-  claim_type: string;
-  evidence_level: "strong" | "weak" | "none";
-  marker: "🟢" | "🟡" | "🔴";
-}
-
 export interface PharmaUserVoice {
   voice_id: string;
   text: string;
   source: string;
+  platform?: string;
   imported_by?: string;
   imported_at?: string;
 }
 
-export interface PharmaScene {
+export interface PharmaSceneCandidate {
   scene_id: string;
   scene_no?: string;
-  name: string;
-  cluster?: string;
-  cluster_label?: string;
-  target_audience?: string;
-  audience: string[] | string;
-  audience_scope?: { claim_nos: string[]; texts: string[] };
-  symptom_keywords?: string[];
-  matched_terms?: string[];
-  time_of_day?: string;
-  location?: string;
-  trigger_event?: string;
-  trigger: string;
+  title: string;
+  name?: string;
+  scene_name?: string;
+  target_audience: string;
+  life_context: string;
+  emotional_pain: string;
   core_pain?: string;
-  search_keywords?: string[];
-  keywords_notice?: string;
-  inner_monologue?: string;
-  content_hook?: string;
-  trust_anchors?: string[];
-  brand_product?: string[];
-  existing_channels?: string[];
-  linked_claims?: PharmaSceneLinkedClaim[];
-  user_voices?: Array<Pick<PharmaUserVoice, "voice_id" | "text" | "source">>;
-  user_voices_notice?: string;
-  generation_mode?: string;
-  user_language: string[];
-  allowed_claim_ids: string[];
-  blocked_topics: string[];
+  competitor_gap: string | {
+    gap_id?: string;
+    summary?: string;
+    competitor_reality?: string;
+    entry_angle?: string;
+  };
+  opportunity?: string;
+  content_hook: string;
   recommended_platforms: string[];
   evidence_coverage: number;
-  selected?: boolean;
-  deleted?: boolean;
-  priority?: "" | "strong" | "weak";
+  confidence?: number;
+  selected: boolean;
+  priority: "P0" | "P1" | "P2" | "";
+  status?: string;
+  source_item_ids?: string[];
+  tags?: string[];
+  scene_elements?: { time?: string; location?: string; trigger?: string };
+  time_of_day?: string;
+  location?: string;
+  trigger?: string;
+  inner_monologue?: string;
+  user_inner_monologue?: string;
+  search_keywords?: string[];
+  symptom_keywords?: string[];
+  language_translation?: string;
+  translation_source?: string[];
+  audience_profile?: string;
+  review_status?: "strong" | "weak" | "delete" | "keep" | string;
+  translation_layers?: {
+    symptom_keywords?: string[];
+    audience_profile?: string;
+    scene_elements?: { time?: string; location?: string; trigger?: string };
+    language_translation?: string;
+    source_claim_ids?: string[];
+    evidence_guard?: string;
+  };
+  evidence_gate?: "strong" | "weak" | "blocked" | string;
+  voice_anchor_status?: "verified" | "insufficient_sample" | string;
+  voice_anchor_distinct_count?: number;
+  voice_anchor_required_count?: number;
+  direct_voice_count?: number;
+  brand_product?: string[];
+  existing_channels?: string[];
+  priority_metrics?: {
+    basis?: string;
+    sample_count?: number;
+    sample_share?: number;
+    content_readiness?: "high" | "medium" | "low";
+  };
+  seeding_content?: {
+    title?: string;
+    body?: string;
+    status?: string;
+    claim_ids?: string[];
+    source_item_ids?: string[];
+  };
+  talk_tracks?: Array<{ label: string; text: string }>;
+  associated_verified_claims?: PharmaSceneCandidate["linked_claims"];
+  verified_claims?: PharmaSceneCandidate["linked_claims"];
+  platform_real_quotes?: PharmaSceneCandidate["user_voices"];
+  competitor_analysis_context?: Record<string, unknown>;
+  trust_anchors?: string[];
+  linked_claims?: Array<{
+    claim_id?: string;
+    claim_no?: string;
+    text?: string;
+    evidence_level?: "strong" | "weak" | "none" | string;
+  }>;
+  blocked_topics?: string[];
+  user_voices: Array<{
+    item_id?: string;
+    platform: string;
+    quote: string;
+    text?: string;
+    likes?: number | null;
+    url?: string;
+    source?: string;
+    relation?: "direct" | "background";
+  }>;
   note?: string;
-  status: string;
+  gap_id?: string;
+  competitor_gap_id?: string;
+  scene_fingerprint?: string;
+  generated_content_ids?: string[];
+  content_count?: number;
+  content_refs?: Array<{
+    content_id: string;
+    title?: string;
+    platform?: string;
+    content_type?: string;
+  }>;
 }
 
 export interface PharmaEvidence {
@@ -188,13 +244,26 @@ export interface PharmaClaim {
   page_no?: number | null;
   evidence_level: "strong" | "weak" | "none";
   evidence?: PharmaEvidence[];
+  accepted?: boolean;
+  literature_confirmed?: boolean;
   medical_confirmed?: boolean;
+  allowed_expression?: string;
   allowed?: boolean;
   status?: string;
 }
 
 export interface PharmaLiteratureCitation {
   citation_id: string;
+  document_key?: string;
+  reference_id?: string;
+  context_only?: boolean;
+  verified_primary?: boolean;
+  pages?: number[];
+  chunk_ids?: string[];
+  source_id?: string;
+  doc_id?: string;
+  chunk_id?: string;
+  kb_id?: string;
   source_channel: "leaflet" | "uploaded" | "knowledge_base" | "pubmed";
   source_kind: string;
   source_kind_label?: string;
@@ -225,14 +294,21 @@ export interface PharmaLiteratureClaim {
   claim_no: string;
   claim_type: "ingredients" | "efficacy" | "audience" | "endorsement";
   claim_type_label?: string;
+  restrictive_audience?: boolean;
   text: string;
   product_name?: string;
   source_field?: string;
   source_label?: string;
   source_text?: string;
   source_type?: string;
+  source_channel?: PharmaLiteratureCitation["source_channel"];
+  source_id?: string;
+  extraction_method?: "literal" | "model";
+  context_source_id?: string;
   page_no?: number | null;
   citations: PharmaLiteratureCitation[];
+  cross_verified?: boolean;
+  evidence_summary?: { documents: number; verified_primary: number };
   source_coverage?: Partial<
     Record<
       "uploaded" | "knowledge_base",
@@ -268,16 +344,7 @@ export interface PharmaLiteratureClaim {
   triple_card: PharmaTripleCard;
 }
 
-export type LiteratureTier = "light" | "standard" | "deep";
-
-export interface PharmaKnowledgeTriple {
-  claim_no: string;
-  ingredient: string;
-  target: string;
-  indication: string;
-  basis_citation_ids: string[];
-  hint_only?: boolean;
-}
+export type LiteratureTier = "light" | "standard";
 
 export interface PharmaTripleTableRow {
   claim_no: string;
@@ -330,6 +397,15 @@ export interface PharmaLiteratureRedline {
 
 export interface PharmaContentFootnote {
   index: number;
+  claim_ids?: string[];
+  claim_nos?: string[];
+  citation_ids?: string[];
+  excerpts?: string[];
+  source_id?: string;
+  source_channel?: PharmaLiteratureCitation["source_channel"];
+  doc_id?: string;
+  chunk_id?: string;
+  kb_id?: string;
   claim_id?: string;
   claim_no?: string;
   source_label: string;
@@ -354,10 +430,20 @@ export interface PharmaLiteratureState {
   kb_ids: string[];
   kb_names: string[];
   matched_at?: string | null;
+  sources_changed?: boolean;
+  kb_auto?: boolean;
   ai_notice?: string;
+  extraction_notice?: string;
+  kb_warning?: string;
+  source_summary?: {
+    product_name: string;
+    source_count: number;
+    uploaded_documents: number;
+    knowledge_base_chunks: number;
+    claim_counts: Partial<Record<PharmaLiteratureClaim["claim_type"], number>>;
+  };
   tier?: LiteratureTier;
   tier_notice?: string;
-  knowledge_graph?: PharmaKnowledgeTriple[];
   reused_from?: {
     project_id?: string;
     signed_at?: string;
@@ -661,7 +747,10 @@ export interface PharmaContent {
   footnotes?: PharmaContentFootnote[];
   content?: string;
   claim_ids: string[];
+  /** Read-only reference retained for historical content. */
   scene_id?: string | null;
+  gap_id?: string;
+  topic_group?: string;
   status: string;
   risks?: ComplianceRisk[];
   compliance_status?: string;
@@ -699,6 +788,28 @@ export interface PharmaContent {
   publish_url?: string;
   published_at?: string;
   is_hit?: boolean;
+  scene_refs?: string[];
+  scene_ref_details?: Array<{
+    scene_id: string;
+    scene_no?: string;
+    scene_title?: string;
+    match?: string;
+  }>;
+}
+
+export interface SceneContentLinkResult {
+  query?: string;
+  scene?: {
+    scene_id: string;
+    scene_no?: string;
+    title?: string;
+    content_count?: number;
+    generated_content_ids?: string[];
+    content_refs?: Array<Record<string, unknown>>;
+  };
+  content?: PharmaContent;
+  scenes: Array<Record<string, unknown>>;
+  contents: Array<PharmaContent>;
 }
 
 export type PublishStatus =
@@ -710,6 +821,7 @@ export type PublishStatus =
 
 export interface AuditChainRow {
   step: number;
+  removed?: boolean;
   step_label: string;
   name: string;
   confirmer: string;
@@ -791,8 +903,12 @@ export interface ContentBatchTopic {
 export interface ContentBatch {
   topic_matrix: Array<{
     group: string;
-    scene_no: string;
+    /** Read-only reference retained for historical topic matrices. */
+    scene_no?: string;
     group_name: string;
+    gap_id?: string;
+    theme?: string;
+    group_type?: string;
     topics: ContentBatchTopic[];
   }>;
   topic_count: number;
@@ -807,7 +923,6 @@ export interface ContentBatch {
   comment_replies: Array<{ q: string; a: string }>;
   channels: string[];
   total: number;
-  scene_count: number;
   gap_count: number;
   generated_at: string;
   provider_label: string;
@@ -851,13 +966,23 @@ export interface PharmaUserNote {
   created_by?: string;
 }
 
-export type CompetitorPlatform = "douyin" | "xiaohongshu" | "zhihu" | "ecommerce";
-export type CompetitorMode = "light" | "standard" | "deep";
+export type CompetitorPlatform =
+  | "douyin"
+  | "xiaohongshu"
+  | "zhihu"
+  | "ecommerce"
+  | "taobao"
+  | "jd";
+export type CompetitorMode = "light" | "standard" | "deep" | "justone";
 
 export interface CompetitorItem {
   item_id: string;
+  ref_id?: string;
+  parent_ref?: string;
+  price_source?: string;
   platform: CompetitorPlatform;
-  kind: "post" | "comment" | "hot" | "product" | "page";
+  kind: "post" | "comment" | "hot" | "product" | "page" | "review" | "question";
+  source_type?: "social" | "ecommerce";
   channel?: string;
   keyword?: string;
   title?: string;
@@ -869,6 +994,12 @@ export interface CompetitorItem {
   collects?: number | null;
   heat?: number | null;
   price?: number | null;
+  spec?: string;
+  brand?: string;
+  sales?: number | null;
+  detail_data?: unknown;
+  sales_data?: unknown;
+  price_data?: unknown;
   url?: string;
   source_mode?: CompetitorMode;
   collected_at?: string;
@@ -877,8 +1008,8 @@ export interface CompetitorItem {
 export interface CompetitorGap {
   gap_id: string;
   scene: string;
-  our_scene_no?: string;
   competitor_coverage: number;
+  user_feedback_count?: number;
   evidence?: string;
   evidence_engagement?: number;
   opportunity: string;
@@ -891,8 +1022,22 @@ export interface CompetitorGap {
 }
 
 export interface CompetitorAnalysis {
+  local_review?: boolean;
+  incomplete_groups?: string[];
+  scene_saturation?: Array<{
+    scene: string;
+    coverage: number;
+    total: number;
+    share: number | null;
+    saturation: string;
+    feedback_count: number;
+    item_ids: string[];
+    feedback_ids: string[];
+  }>;
+  pricing_advice?: string;
   formula_templates: Array<{
     template_id: string;
+    reference_only?: boolean;
     platform?: string;
     opening?: string;
     middle?: string;
@@ -919,6 +1064,7 @@ export interface CompetitorAnalysis {
     url?: string;
   }>;
   platform_strategy: Array<{
+    reference_only?: boolean;
     platform: string;
     platform_label: string;
     tone?: string;
@@ -933,9 +1079,19 @@ export interface CompetitorAnalysis {
     commercial_item_ids?: string[];
     note?: string;
   }>;
+  price_bands?: {
+    count: number;
+    min: number | null;
+    median: number | null;
+    max: number | null;
+    bands: Array<{ platform: string; count: number; min: number; median: number; max: number }>;
+  };
   price_tiers?: Array<{
     tier: string;
     tier_label?: string;
+    platform?: CompetitorPlatform;
+    source?: string;
+    title?: string;
     brand: string;
     spec?: string;
     price?: string;
@@ -954,9 +1110,11 @@ export interface CompetitorAnalysis {
   radar_brands?: string[];
   sample_assessment?: {
     sufficient: boolean;
+    supplement_completed?: boolean;
     post_count?: number;
     price_count?: number;
     platform_counts?: Partial<Record<CompetitorPlatform, number>>;
+    feedback_count?: number;
     missing?: string[];
     suggested_keywords?: string[];
     suggested_platforms?: CompetitorPlatform[];
@@ -966,24 +1124,35 @@ export interface CompetitorAnalysis {
 }
 
 export interface CompetitorState {
+  excluded_ids?: string[];
+  analysis_preserved?: boolean;
   mode: CompetitorMode | "";
   platforms: string[];
   keywords: string[];
   brands: string[];
   urls: string[];
   items: CompetitorItem[];
+  social_items?: CompetitorItem[];
+  ecommerce_items?: CompetitorItem[];
   warnings: string[];
   scans: Array<{
     scan_id: string;
+    duration_ms?: number;
     mode: CompetitorMode;
     mode_label: string;
+    product_filtered?: boolean;
     platforms: string[];
     keywords: string[];
+    brands?: string[];
     per_keyword?: number;
+    social_count?: number;
+    ecommerce_count?: number;
     keyword_counts?: Array<{ platform: string; keyword: string; count: number }>;
     url_count: number;
     fetched: number;
     added: number;
+    updated?: number;
+    one_click_supplement?: boolean;
     warnings: string[];
     operator: string;
     time: string;
@@ -1006,6 +1175,8 @@ export interface CompetitorCapabilities {
   modes: Record<CompetitorMode, string>;
   tikhub_configured: boolean;
   opencli_available: boolean;
+  just_api_configured?: boolean;
+  tik_api_configured?: boolean;
 }
 
 export interface PharmaProjectSummary {
@@ -1056,6 +1227,17 @@ export interface PharmaProject {
   keywords: PharmaKeyword[];
   workflow?: PharmaWorkflow;
   dimensions?: PharmaDimension[];
+  profile_analysis?: {
+    status: string;
+    analyzed_at: string;
+    source: string;
+  };
+  scene_prerequisites?: {
+    profile_ready: boolean;
+    competitor_ready: boolean;
+    ready: boolean;
+    reason: string;
+  };
   channel_analysis?: PharmaChannelAnalysis | null;
   dimension_generation?: {
     drug_name?: string;
@@ -1069,8 +1251,8 @@ export interface PharmaProject {
     generated_at?: string;
   };
   safety_constraints?: PharmaSafetyConstraint[];
-  scenes?: PharmaScene[];
   competitor?: CompetitorState;
+  scenes?: PharmaSceneCandidate[];
   compliance_filter?: ComplianceFilterState;
   user_voices_pool?: PharmaUserVoice[];
   claims?: PharmaClaim[];
@@ -1117,8 +1299,12 @@ export type PharmaWorkflowAction =
   | "confirm_profile"
   | "confirm_dimensions"
   | "confirm_literature"
-  | "confirm_scenes"
   | "confirm_competitor"
+  | "generate_scenes"
+  | "rebuild_scenes"
+  | "update_scene_selection"
+  | "confirm_scenes"
+  | "request_scene_rework"
   | "confirm_compliance_filter"
   | "confirm_keywords"
   | "confirm_evidence"
@@ -1309,7 +1495,7 @@ export const pharmaTranslatorApi = {
     );
   },
 
-  /** 现有渠道：上传渠道资料（JPG/PNG/PDF），按原文关键词分析五类渠道 */
+  /** 说明书自动识别之外，可补充上传渠道资料（JPG/PNG/PDF）。 */
   analyzeChannels(projectId: string, file: File) {
     const form = new FormData();
     form.append("file", file);
@@ -1346,16 +1532,15 @@ export const pharmaTranslatorApi = {
     projectId: string,
     payload: { kbIds?: string[]; kbNames?: string[]; tier?: LiteratureTier },
   ) {
-    return withProjectRecovery(projectId, 240000, () =>
-      apiV1Client.post<Envelope<PharmaProject>>(
-        `/pharma-translator/projects/${projectId}/literature/match`,
-        {
-          kb_ids: payload.kbIds || [],
-          kb_names: payload.kbNames || [],
-          tier: payload.tier || "light",
-        },
-        { timeout: 240000 },
-      ),
+    // 大文档需要排队分批处理。断线时由页面按 matched_at 轮询，避免误用其他更新。
+    return apiV1Client.post<Envelope<PharmaProject>>(
+      '/pharma-translator/projects/' + projectId + '/literature/match',
+      {
+        kb_ids: payload.kbIds || [],
+        kb_names: payload.kbNames || [],
+        tier: payload.tier || "light",
+      },
+      { timeout: 900000 },
     );
   },
 
@@ -1407,6 +1592,9 @@ export const pharmaTranslatorApi = {
       brands: string[];
       urls: string[];
       per_keyword: number;
+      social_count?: number;
+      ecommerce_count?: number;
+      one_click_supplement?: boolean;
     },
   ) {
     return withProjectRecovery(projectId, 300000, () =>
@@ -1428,6 +1616,16 @@ export const pharmaTranslatorApi = {
     );
   },
 
+  generateScenes(projectId: string) {
+    return withProjectRecovery(projectId, 180000, () =>
+      apiV1Client.post<Envelope<PharmaProject>>(
+        `/pharma-translator/projects/${projectId}/scenes/generate`,
+        {},
+        { timeout: 180000 },
+      ),
+    );
+  },
+
   generateContentBatch(
     projectId: string,
     payload: { channels: string[]; total: number },
@@ -1439,6 +1637,22 @@ export const pharmaTranslatorApi = {
         // 30-50 条按渠道分批并发生成，最长可达数轮模型调用
         { timeout: 900000 },
       ),
+    );
+  },
+
+  sceneContentLinks(
+    projectId: string,
+    params: { sceneId?: string; contentId?: string; query?: string } = {},
+  ) {
+    return apiV1Client.get<Envelope<SceneContentLinkResult>>(
+      `/pharma-translator/projects/${projectId}/scene-content-links`,
+      {
+        params: {
+          scene_id: params.sceneId || undefined,
+          content_id: params.contentId || undefined,
+          q: params.query || undefined,
+        },
+      },
     );
   },
 

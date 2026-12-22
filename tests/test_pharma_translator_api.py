@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import io
-import json
 from types import SimpleNamespace
 
 import httpx
@@ -512,3 +511,50 @@ async def test_user_voice_routes_import_and_delete(pharma_client):
 
     missing = await client.delete(f"{voices_url}/not-exists")
     assert missing.status_code == 422
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tier", ["light", "standard", "deep"])
+async def test_literature_tiers_preserve_pubmed_without_graph(
+    pharma_client, monkeypatch, tier
+):
+    client, app = pharma_client
+    svc = app.state.services.pharma_translator
+    created = await client.post(
+        "/api/v1/pharma-translator/analyze",
+        data={"manual_text": LEAFLET_TEXT},
+        files={"file": ("leaflet.png", _png_bytes(), "image/png")},
+    )
+    project = created.json()["data"]
+    path = "/api/v1/pharma-translator/projects/" + project["project_id"]
+    for field in project["fields"]:
+        field["confirmed"] = True
+    approved = await client.post(
+        path + "/workflow/actions",
+        json={"action": "confirm_profile", "data": {"fields": project["fields"]}},
+    )
+    assert approved.status_code == 200
+    calls = []
+    stats = "PubMed 补证检索 8 条卖点，获得 14 篇摘要"
+
+    async def pubmed(data, claims, provider):
+        calls.append(data["project_id"])
+        return [], stats
+
+    monkeypatch.setattr(svc, "_pubmed_corpus", pubmed)
+    match = await client.post(path + "/literature/match", json={"tier": tier})
+    assert match.status_code == 200, match.text
+    initial = match.json()["data"]
+    state = initial["literature"]
+    assert initial["workflow"]["current_step"] == 3
+    assert initial["literature_claims"] and state["matched_at"]
+    assert state["tier"] == ("light" if tier == "light" else "standard")
+    assert calls == ([] if tier == "light" else [project["project_id"]])
+    assert state["tier_notice"] == ("" if tier == "light" else stats)
+    assert {"knowledge_graph", "triple_progress", "can_retry_triples"}.isdisjoint(state)
+    assert not hasattr(svc, "_infer_knowledge_triples")
+    response = await client.post(
+        path + "/literature/retry-triples", json={"matched_at": state["matched_at"]}
+    )
+    assert response.status_code in {404, 405}
+    assert not any(url.endswith("/retry-triples") for url in app.openapi()["paths"])

@@ -5,6 +5,7 @@ import { ref, computed } from 'vue'
 import ConfigItemRenderer from './ConfigItemRenderer.vue'
 import TemplateListEditor from './TemplateListEditor.vue'
 import PersonaQuickPreview from './PersonaQuickPreview.vue'
+import CommerceApiCredentials from '@/components/config/CommerceApiCredentials.vue'
 import { useI18n, useModuleI18n } from '@/i18n/composables'
 import { useConfigTextResolver } from '@/composables/useConfigTextResolver'
 
@@ -323,6 +324,10 @@ function getSpecialSubtype(value) {
             />
           </v-col>
         </v-row>
+
+        <CommerceApiCredentials
+          v-if="!pluginName && !itemMeta?.invisible && itemKey === 'provider_settings.image_caption_prompt'"
+        />
 
         <v-row v-if="!itemMeta?.invisible && itemMeta?._special === 'select_plugin_set'"
           class="plugin-set-display-row">

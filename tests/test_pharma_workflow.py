@@ -50,6 +50,48 @@ def _png_bytes() -> bytes:
     return output.getvalue()
 
 
+def test_existing_channels_are_grounded_in_confirmed_leaflet_text(tmp_path: Path):
+    service = PharmaTranslatorService(tmp_path)
+    leaflet_text = "销售渠道包括医院、药店，京东旗舰店同步销售。"
+    fields = [
+        {
+            "field_code": "drug_name",
+            "label": "药品名称",
+            "value": "康华黑豆馏油软膏",
+            "source_text": "康华黑豆馏油软膏",
+            "source_type": "document_extracted",
+            "confirmed": True,
+        }
+    ]
+    data = {
+        "filename": "康华说明书.pdf",
+        "fields": fields,
+        "pages": [
+            {
+                "page_no": 3,
+                "start_offset": 0,
+                "end_offset": len(leaflet_text),
+                "text": leaflet_text,
+            }
+        ],
+        "dimensions": service._build_dimensions(fields),
+    }
+
+    service._apply_channel_analysis(data)
+
+    channels = next(
+        row for row in data["dimensions"] if row["dimension_id"] == "channels"
+    )
+    assert [item["text"] for item in channels["items"]] == [
+        "医院",
+        "药店",
+        "药品零售商",
+    ]
+    assert all(item["source_field"] == "leaflet" for item in channels["items"])
+    assert all(item["source_label"] == "康华说明书.pdf" for item in channels["items"])
+    assert all(item["page_no"] == 3 for item in channels["items"])
+
+
 async def _new_project(
     service: PharmaTranslatorService, text: str = LEAFLET_TEXT
 ) -> dict:
@@ -86,6 +128,33 @@ def _workflow_action(
     )
 
 
+@pytest.mark.asyncio
+async def test_confirm_profile_retains_leaflet_channel_dimensions(
+    tmp_path: Path,
+):
+    service = PharmaTranslatorService(tmp_path)
+    project = await _new_project(
+        service,
+        LEAFLET_TEXT + "\n现有销售渠道：医院、药店及京东旗舰店。",
+    )
+    project = _workflow_action(
+        service,
+        project,
+        "confirm_profile",
+        {"fields": _confirm_all_fields(project)},
+    )
+
+    channels = next(
+        row for row in project["dimensions"] if row["dimension_id"] == "channels"
+    )
+    assert [item["text"] for item in channels["items"]] == [
+        "医院",
+        "药店",
+        "药品零售商",
+    ]
+    assert all(item["confirmed"] for item in channels["items"])
+
+
 def _compliance_payload(project: dict, decision: str = "keep") -> dict:
     """合规部签字：逐条批注所有 ⚠️谨慎/🟢替换项。"""
     reviews = {
@@ -113,15 +182,41 @@ LITERATURE_SIGNOFF = {
 }
 
 
+async def _new_evidence_project(service, text=LEAFLET_TEXT):
+    # Two independent files, including a positive audience statement.
+    return await service.analyze(
+        username="workflow-user",
+        product_name="",
+        product_type="自动识别",
+        filename="evidence-test.pdf",
+        content=_pdf_bytes(text + "\n【适宜人群】成年人。"),
+    )
+
+
 async def _pass_literature(service: PharmaTranslatorService, project: dict) -> dict:
     """完成第 3 步文献验证：执行匹配并接受全部有证据的卖点。"""
+    if project["filename"] == "evidence-test.pdf":
+        await service.add_literature(
+            username="workflow-user",
+            project_id=project["project_id"],
+            files=[
+                (
+                    "原始研究.docx",
+                    _docx_bytes(
+                        "研究对象为成年人。用于肾精不足、气血两亏所致的头晕、乏力、健忘、失眠。"
+                    ),
+                )
+            ],
+            doc_kind="clinical",
+        )
     project = await service.run_literature_match(
         username="workflow-user", project_id=project["project_id"]
     )
     claims = [
         {
             **claim,
-            "accepted": claim["evidence_level"] in {"strong", "weak"}
+            "accepted": not claim.get("restrictive_audience")
+            and claim["evidence_level"] in {"strong", "weak"}
             and bool(claim["citations"]),
         }
         for claim in project["literature_claims"]
@@ -222,11 +317,31 @@ def _competitor_analysis_output() -> dict:
 async def _pass_competitor(
     service: PharmaTranslatorService, project: dict, monkeypatch
 ) -> dict:
-    """完成第 4 步竞品扫描：mock TikHub 采集 + 固定模型分析 + 选定 P0 切口。"""
+    """完成第 4 步竞品扫描并选择有来源支持的缺口。"""
     from astrbot.dashboard.services import pharma_competitor
 
+    feedback = [
+        "晚上在床上睡不着，担心明早开会",
+        "午休在办公室睡不着，下午没精神",
+        "出差住酒店睡不着，害怕误车",
+        "备考复习后在床上睡不着，担心明天学习",
+        "聚会回家睡不着，明早还要出门",
+        "早上起床还惦记昨晚睡不着，怕工作分心",
+        "换季时半夜醒来睡不着，第二天安排怎么办",
+        "跑步回来还是睡不着，不知道如何安排休息",
+        "失眠买药前想核对规格，商品页怎么写的",
+        "失眠怎么用药，用量看不明白",
+        "睡不着用药前担心副作用，会有刺激吗",
+    ]
+
     async def fake_tikhub(platforms, keywords, per_keyword=20):
-        return [dict(item) for item in COMPETITOR_SAMPLES], []
+        return [
+            *map(dict, COMPETITOR_SAMPLES),
+            *[
+                {**COMPETITOR_SAMPLES[-1], "text": text, "likes": 900 - index}
+                for index, text in enumerate(feedback)
+            ],
+        ], []
 
     monkeypatch.setattr(pharma_competitor, "collect_tikhub", fake_tikhub)
     project = await service.scan_competitors(
@@ -237,7 +352,13 @@ async def _pass_competitor(
         keywords=["失眠"],
     )
     previous = service.core_lifecycle
-    _attach_models(service, [_JsonChatProvider(_competitor_analysis_output())])
+    model = _competitor_analysis_output()
+    model["gap_map"][0].update(
+        scene="失眠对次日安排的影响",
+        evidence=feedback[0],
+        item_ids=["c001", "c004", "c005", "c006"],
+    )
+    _attach_models(service, [_JsonChatProvider(model)])
     try:
         project = await service.analyze_competitors(
             "workflow-user", project["project_id"]
@@ -248,7 +369,27 @@ async def _pass_competitor(
         {"gap_id": gap["gap_id"], "selected": True, "priority": "P0"}
         for gap in project["competitor"]["analysis"]["gap_map"]
     ]
-    return _workflow_action(service, project, "confirm_competitor", {"gaps": gaps})
+    project = _workflow_action(service, project, "confirm_competitor", {"gaps": gaps})
+    # 竞品确认后进入独立的第 5 步场景生成。测试工作流继续向合规步骤推进时，
+    # 先生成候选并确认默认的 3 个重点场景。
+    project = service.generate_scene_candidates("workflow-user", project["project_id"])
+    scenes = project["scenes"]
+    project = _workflow_action(
+        service,
+        project,
+        "confirm_scenes",
+        {
+            "scenes": [
+                {
+                    "scene_id": scene["scene_id"],
+                    "selected": index < 3,
+                    "priority": scene.get("priority") or ("P0" if index < 3 else "P1"),
+                }
+                for index, scene in enumerate(scenes)
+            ]
+        },
+    )
+    return project
 
 
 def _compliance_filter_payload(project: dict, decision: str = "keep") -> dict:
@@ -292,7 +433,7 @@ async def test_seven_step_workflow_generates_traceable_approved_delivery(
     tmp_path: Path, monkeypatch
 ):
     service = PharmaTranslatorService(tmp_path)
-    project = await _new_project(service)
+    project = await _new_evidence_project(service)
     assert project["workflow"]["current_step"] == 1
     assert project["dimensions"] == []
 
@@ -328,24 +469,18 @@ async def test_seven_step_workflow_generates_traceable_approved_delivery(
     )
 
     project = await _pass_competitor(service, project, monkeypatch)
-    assert project["workflow"]["current_step"] == 5
-    assert project["scenes"]
-    valid_claim_ids = {claim["claim_id"] for claim in project["claims"]}
-    for scene in project["scenes"]:
-        assert set(scene["allowed_claim_ids"]) <= valid_claim_ids
+    assert project["workflow"]["current_step"] == 6
+    assert 8 <= len(project["scenes"]) <= 12
+    assert sum(bool(scene.get("selected")) for scene in project["scenes"]) == 3
+    assert all(len(scene.get("user_voices") or []) >= 6 for scene in project["scenes"])
     analysis = project["competitor"]["analysis"]
     assert [gap["priority"] for gap in analysis["gap_map"]] == ["P0"]
     assert analysis["formula_templates"][0]["item_ids"] == ["c001"]
     assert [anchor["label"] for anchor in analysis["trust_anchors"]] == ["成分党背书"]
-    assert [voice["quote"] for voice in analysis["user_voices"]] == ["半夜醒来"]
+    quotes = [voice["quote"] for voice in analysis["user_voices"]]
+    assert "半夜醒来" in quotes and "完全治好了失眠" not in quotes
     assert analysis["price_bands"]["count"] == 0
 
-    project = _workflow_action(
-        service,
-        project,
-        "confirm_scenes",
-        {"scenes": project["scenes"]},
-    )
     assert project["workflow"]["current_step"] == 6
     project = await _pass_compliance_filter(service, project)
     assert project["compliance_filter"]["status"] == "confirmed"
@@ -379,29 +514,141 @@ async def test_seven_step_workflow_generates_traceable_approved_delivery(
     project = _workflow_action(service, project, "final_approve", _final_payload())
     assert project["workflow"]["status"] == "approved"
     assert project["status"] == "approved"
-    assert len(project["version_history"]) == 13
+    assert len(project["version_history"]) == 15
     filename, delivery = service.export_delivery_json(
         "workflow-user", project["project_id"]
     )
     assert filename.endswith("_内容交付包.json")
     assert b'"contents"' in delivery
     project_dir = service._project_dir("workflow-user", project["project_id"])
-    assert len(list((project_dir / "versions").glob("*.json"))) == 13
+    assert len(list((project_dir / "versions").glob("*.json"))) == 15
 
 
 async def _reach_content_step(service, monkeypatch, text: str = LEAFLET_TEXT) -> dict:
-    project = await _new_project(service, text)
+    project = await _new_evidence_project(service, text)
     project = _workflow_action(
         service, project, "confirm_profile", {"fields": _confirm_all_fields(project)}
     )
     project = await _pass_literature(service, project)
     project = await _pass_competitor(service, project, monkeypatch)
-    project = _workflow_action(
-        service, project, "confirm_scenes", {"scenes": project["scenes"]}
-    )
     project = await _pass_compliance_filter(service, project)
     assert project["workflow"]["current_step"] == 9
     return project
+
+
+@pytest.mark.asyncio
+async def test_content_generation_ignores_historical_scenes(
+    tmp_path: Path, monkeypatch
+):
+    service = PharmaTranslatorService(tmp_path)
+    project = await _reach_content_step(service, monkeypatch)
+    historical = json.loads(json.dumps(project, ensure_ascii=False))
+    historical["scenes"] = [
+        {
+            "scene_id": "history-only",
+            "scene_no": "S99",
+            "name": "历史剧情不能成为内容依据",
+            "selected": True,
+            "status": "confirmed",
+            "content_plan": {"seed_content": "历史剧情不能成为内容依据"},
+        }
+    ]
+    historical["legacy_scenes"] = [{"name": "更早的历史剧情"}]
+
+    inputs = service._content_batch_inputs(project, ["小红书图文"])
+    historical_inputs = service._content_batch_inputs(historical, ["小红书图文"])
+    assert inputs["scene_inputs"]
+    assert historical_inputs["scene_inputs"] == []
+    assert "scenes" not in inputs and "scene_by_no" not in inputs
+    model_input = json.loads(inputs["prompt"])
+    historical_model_input = json.loads(historical_inputs["prompt"])
+    assert "scenes" not in model_input
+    assert "selected_scenes" in model_input
+    assert "selected_scenes" not in historical_model_input
+    assert model_input["verified_claims"]
+    assert "历史剧情" not in inputs["prompt"]
+
+    generated = service._generate_contents(
+        project, platforms=["公众号"], count=2, tone="专业克制"
+    )
+    from_history = service._generate_contents(
+        historical, platforms=["公众号"], count=2, tone="专业克制"
+    )
+    assert [(row["title"], row["body"], row["claim_ids"]) for row in generated] == [
+        (row["title"], row["body"], row["claim_ids"]) for row in from_history
+    ]
+    assert all(
+        not {"scene_id", "scene_no", "content_plan"}.intersection(row)
+        for row in from_history
+    )
+
+
+def test_content_samples_use_topics_and_gaps_while_ignoring_historical_scene_numbers():
+    rows = [
+        {"content_id": "a", "topic_group": "主题甲", "scene_no": "S1"},
+        {"content_id": "duplicate-topic", "topic_group": "主题甲", "scene_no": "S2"},
+        {"content_id": "b", "topic_group": "主题乙", "scene_no": "S1"},
+        {"content_id": "c", "gap_id": "G3", "scene_no": "S1"},
+    ]
+    historical = {
+        "contents": [
+            {"batch_role": "full", "channel": "小红书图文", **row} for row in rows
+        ]
+    }
+    current = json.loads(json.dumps(historical, ensure_ascii=False))
+    for row in current["contents"]:
+        row.pop("scene_no")
+
+    PharmaTranslatorService._mark_content_samples(historical)
+    PharmaTranslatorService._mark_content_samples(current)
+
+    def sample_ids(data):
+        return [
+            row["content_id"]
+            for row in sorted(
+                data["contents"], key=lambda item: item.get("sample_no", 99)
+            )
+            if row.get("sample_no")
+        ]
+
+    assert sample_ids(historical) == sample_ids(current) == ["a", "b", "c"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "platforms",
+    [
+        ["公众号", "小红书"],
+        [
+            "小红书图文",
+            "小红书口播",
+            "抖音短视频",
+            "视频号",
+            "公众号",
+            "知乎",
+            "医生端",
+            "患者教育",
+        ],
+        ["自定义渠道甲", "自定义渠道乙"],
+    ],
+)
+async def test_content_generation_covers_requested_platforms_without_duplicate_copy(
+    tmp_path: Path, monkeypatch, platforms
+):
+    service = PharmaTranslatorService(tmp_path)
+    project = await _reach_content_step(service, monkeypatch)
+
+    contents = service._generate_contents(
+        project, platforms=platforms, count=2, tone="专业克制"
+    )
+
+    assert {row["platform"] for row in contents} == set(platforms)
+    assert len({row["title"] for row in contents}) == len(contents)
+    assert len({row["body"] for row in contents}) == len(contents)
+    valid_claims = {
+        row["claim_id"] for row in project["claims"] if row["medical_confirmed"]
+    }
+    assert all(set(row["claim_ids"]) <= valid_claims for row in contents)
 
 
 def _content_batch_output(
@@ -456,10 +703,17 @@ def _content_batch_output(
             *(
                 [
                     {
+                        "scene_no": scene_no,
+                        "title": "风险话术",
+                        "body": "根治失眠。效果因个体差异而不同，请仔细阅读说明书并在医师或药师指导下使用。",
+                        "claim_nos": [claim_no],
+                    },
+                    {
+                        "scene_no": scene_no,
                         "title": "未验证卖点",
                         "body": "据说三天见效。效果因个体差异而不同，请仔细阅读说明书并在医师或药师指导下使用。",
                         "claim_nos": ["F99"],
-                    }
+                    },
                 ]
                 if with_unverified
                 else []
@@ -475,10 +729,19 @@ async def test_content_batch_generates_matrix_samples_and_dual_signoff(
     service = PharmaTranslatorService(tmp_path)
     project = await _reach_content_step(service, monkeypatch)
     claim_no = project["claims"][0]["claim_no"]
-    scene = next(scene for scene in project["scenes"] if scene.get("selected"))
-    provider = _JsonChatProvider(
-        _content_batch_output(claim_no, scene.get("scene_no") or scene["scene_id"])
-    )
+
+    class PlatformProvider(_JsonChatProvider):
+        async def text_chat(self, **kwargs):
+            reply = await super().text_chat(**kwargs)
+            if "只生成「抖音短视频」" in kwargs["system_prompt"]:
+                channel_result = json.loads(reply.completion_text)
+                for item in channel_result["items"]:
+                    item["title"] = "夜班日记 · " + item["title"]
+                    item["body"] = "镜头回到工位。" + item["body"]
+                reply.completion_text = json.dumps(channel_result, ensure_ascii=False)
+            return reply
+
+    provider = PlatformProvider(_content_batch_output(claim_no, "legacy-scene"))
     _attach_models(service, [provider])
 
     project = await service.generate_content_batch(
@@ -499,6 +762,10 @@ async def test_content_batch_generates_matrix_samples_and_dual_signoff(
     assert all(topic["claim_nos"] in ([claim_no], []) for topic in topics)
     assert topics[1]["channel"] == "小红书图文"
     assert len(batch["comment_replies"]) == 5
+    assert all(
+        not {"scene_id", "scene_no", "content_plan"}.intersection(content)
+        for content in project["contents"]
+    )
     roles = [content["batch_role"] for content in project["contents"]]
     assert roles == ["full"] * 4 + ["comment_replies"]
     assert batch["content_count"] == 5
@@ -510,12 +777,11 @@ async def test_content_batch_generates_matrix_samples_and_dual_signoff(
     douyin = [c for c in project["contents"] if c["channel"] == "抖音短视频"]
     assert any("钩子" in issue for issue in douyin[0]["quality_issues"])
     unverified = [c for c in project["contents"] if c.get("unverified_claim_refs")]
-    assert {c["channel"] for c in unverified} == {"小红书图文", "抖音短视频"}
-    assert unverified[0]["unverified_claim_refs"] == ["F99"]
-    assert unverified[0]["compliance_label"]
+    # 未知卖点引用直接淘汰，仍要拦截使用了有效编号的违规话术。
+    assert not unverified
+    assert all("未验证卖点" not in c["title"] for c in project["contents"])
     assert any(
-        risk["rule_id"] == "rule_claim_alignment_002"
-        for risk in project["compliance"]["risks"]
+        risk["rule_id"] == "rule_cure_001" for risk in project["compliance"]["risks"]
     )
     assert project["compliance"]["status"] == "blocked"
     assert all(content.get("compliance_label") for content in project["contents"])
@@ -538,7 +804,7 @@ async def test_content_batch_generates_matrix_samples_and_dual_signoff(
             comment="x",
         )
     provider.output = _content_batch_output(
-        claim_no, scene.get("scene_no") or scene["scene_id"], with_unverified=False
+        claim_no, "legacy-scene", with_unverified=False
     )
     for channel in ("小红书图文", "抖音短视频"):
         project = await service.rework_content_channel(
@@ -546,7 +812,7 @@ async def test_content_batch_generates_matrix_samples_and_dual_signoff(
             project["project_id"],
             channel=channel,
             reason="unverified_claim",
-            comment="删除未验证卖点 F99",
+            comment="删除违规的根治承诺",
         )
     reworks = project["content_batch"]["reworks"]
     assert [(row["channel"], row["replaced"], row["generated"]) for row in reworks] == [
@@ -591,14 +857,24 @@ async def test_content_batch_generates_matrix_samples_and_dual_signoff(
             _workflow_action(service, project, "final_approve", bad)
     chain = project["audit_chain"]
     assert [row["step"] for row in chain] == [1, 2, 3, 4, 5, 6, 7]
-    assert all(row["status"] == "confirmed" for row in chain[:6])
+    assert chain[3].get("removed") is not True
+    assert chain[4].get("removed") is not True
+    assert all(
+        row["status"] == "confirmed" for row in chain[:6] if not row.get("removed")
+    )
     assert chain[6]["status"] != "confirmed"
 
     project = _workflow_action(service, project, "final_approve", _final_payload())
     final = project["approvals"]["final"]["record"]
     assert final["signer_name"] == "王总监"
     assert final["publish_authorization"]["authorized"] is True
-    assert all(row["status"] == "confirmed" for row in final["audit_chain"])
+    assert final["audit_chain"][3].get("removed") is not True
+    assert final["audit_chain"][4].get("removed") is not True
+    assert all(
+        row["status"] == "confirmed"
+        for row in final["audit_chain"]
+        if not row.get("removed")
+    )
     assert project["audit_chain"][6]["status"] == "confirmed"
 
     _, delivery = service.export_delivery_json("workflow-user", project["project_id"])
@@ -654,7 +930,7 @@ async def test_content_batch_generates_matrix_samples_and_dual_signoff(
     assert any("发布状态" in str(value) for value in header)
 
     reuse = service.sku_reuse_status("workflow-user", project["project_id"])
-    assert reuse["available"] is True and reuse["reusable_steps"] == [1, 2, 3, 4]
+    assert reuse["available"] is True and reuse["reusable_steps"] == [1, 2, 3, 4, 5]
 
     content_id = project["contents"][0]["content_id"]
     with pytest.raises(PharmaTranslatorError, match="发布状态无效"):
@@ -725,8 +1001,7 @@ async def test_content_batch_topics_samples_and_matched_images(
     service = PharmaTranslatorService(tmp_path)
     project = await _reach_content_step(service, monkeypatch)
     claim_no = project["claims"][0]["claim_no"]
-    scene = next(scene for scene in project["scenes"] if scene.get("selected"))
-    output = _content_batch_output(claim_no, scene.get("scene_no") or scene["scene_id"])
+    output = _content_batch_output(claim_no, "legacy-scene")
     output["items"][0]["assets"] = ["图1 下午3点工位犯困", "图2 成分表平铺"]
     provider = _JsonChatProvider(output)
     _attach_models(service, [provider])
@@ -1100,8 +1375,8 @@ async def test_workflow_enforces_order_empty_evidence_and_terminal_state(
     service = PharmaTranslatorService(tmp_path)
     project = await _new_project(service)
 
-    with pytest.raises(PharmaTranslatorError, match="只能在第 5 步"):
-        _workflow_action(service, project, "confirm_scenes", {"scenes": []})
+    with pytest.raises(PharmaTranslatorError, match="只能在第 4 步"):
+        _workflow_action(service, project, "confirm_competitor", {"gaps": []})
 
     fields = _confirm_all_fields(project)
     fields[0]["value"] = ""
@@ -1279,30 +1554,212 @@ async def test_competitor_analysis_spreads_groups_and_shares_failures(
     failed = _ConcurrentCompetitorProvider(
         _competitor_analysis_output(), provider_id="slow", failure=RuntimeError("boom")
     )
-    fallback = _ConcurrentCompetitorProvider(
-        _competitor_analysis_output(), provider_id="fallback"
-    )
+    output = _competitor_analysis_output()
+    # 本测试验证模型调度，成功模型需要返回满足当前引用校验的缺口。
+    output["gap_map"] = [
+        {
+            "scene": "夜间困扰",
+            "evidence": "半夜醒来",
+            "opportunity": "核对样本是否回答夜间困扰",
+            "item_ids": ["c003", "c001"],
+        }
+    ]
+    fallback = _ConcurrentCompetitorProvider(output, provider_id="fallback")
     _attach_models(service, [failed, fallback], current=failed)
 
-    analyzed = await service.analyze_competitors(
-        "workflow-user", project["project_id"]
-    )
+    analyzed = await service.analyze_competitors("workflow-user", project["project_id"])
 
-    # 分析组按模型轮询分发、每模型并发 2：起始落在 failed 的两组并行失败后
-    # 共享失败状态并切换到 fallback，最终 5 个组全部由 fallback 完成
+    # 分析组按模型轮询分发。失败模型上的已启动请求完成首轮后切换，最终全部由 fallback 完成。
     assert failed.max_active <= 2
-    assert len(failed.calls) == 2
+    assert len(failed.calls) == 3
     assert fallback.max_active <= 2
     assert len(fallback.calls) == 5
     assert sorted(call["max_tokens"] for call in fallback.calls) == [
         800,
         1000,
         1000,
-        1200,
         1600,
+        3200,
     ]
     assert all(call["request_max_retries"] == 1 for call in fallback.calls)
     assert analyzed["competitor"]["analysis"]["gap_map"]
+
+
+@pytest.mark.asyncio
+async def test_missing_verified_gap_preserves_stale_report_and_manual_selection(
+    tmp_path, monkeypatch
+):
+    service = PharmaTranslatorService(tmp_path)
+    project = await _competitor_project(service, monkeypatch)
+    output = _competitor_analysis_output()
+    output["gap_map"] = [
+        {
+            "scene": "评论提及的夜间困扰",
+            "evidence": "买家评价提及半夜醒来",
+            "opportunity": "需要核对竞品是否回应该体验",
+            "suggested_priority": "P0",
+            "item_ids": ["c003", "c001"],
+        }
+    ]
+    provider = _ConcurrentCompetitorProvider(output)
+    _attach_models(service, [provider], current=provider)
+
+    await service.analyze_competitors("workflow-user", project["project_id"])
+
+    project_dir, original = service._read_owned_project_with_dir(
+        "workflow-user", project["project_id"]
+    )
+    stale = json.loads(json.dumps(original, ensure_ascii=False))
+    stale_gap = stale["competitor"]["analysis"]["gap_map"][0]
+    stale_gap.update(selected=True, priority="P0")
+    stale["competitor"]["analysis_stale"] = True
+    service._commit_workflow_action(
+        project_dir=project_dir,
+        original=original,
+        data=stale,
+        action="scan_competitors",
+        operator="workflow-user",
+        comment="测试：新增样本后待重新分析",
+    )
+
+    # 其他分组仍有返回，缺口分组却没有任何可核实引用。
+    provider.output["gap_map"] = []
+    retried = await service.analyze_competitors("workflow-user", project["project_id"])
+
+    assert retried["competitor"]["analysis_preserved"]
+    assert retried["competitor"]["analysis_stale"]
+    assert retried["competitor"]["analysis"]["gap_map"][0]["selected"]
+    assert retried["competitor"]["analysis"]["gap_map"][0]["priority"] == "P0"
+    saved = service.get_project("workflow-user", project["project_id"])["competitor"]
+    assert saved["analysis_stale"]
+    assert saved["analysis"]["gap_map"][0]["selected"]
+    assert saved["analysis"]["gap_map"][0]["priority"] == "P0"
+
+
+@pytest.mark.asyncio
+async def test_competitor_gap_parser_retries_with_short_prompt_and_keeps_matching_selection(
+    tmp_path, monkeypatch
+):
+    service = PharmaTranslatorService(tmp_path)
+    project = await _competitor_project(service, monkeypatch)
+    initial = _competitor_analysis_output()
+    initial["gap_map"] = [
+        {
+            "scene": "夜间评论提及的困扰",
+            "evidence": "评论提及半夜醒来",
+            "opportunity": "核对竞品是否回答相关疑问",
+            "suggested_priority": "P1",
+            "item_ids": ["c003", "c001"],
+        }
+    ]
+    baseline_provider = _ConcurrentCompetitorProvider(initial)
+    _attach_models(service, [baseline_provider], current=baseline_provider)
+    await service.analyze_competitors("workflow-user", project["project_id"])
+
+    project_dir, original = service._read_owned_project_with_dir(
+        "workflow-user", project["project_id"]
+    )
+    stale = json.loads(json.dumps(original, ensure_ascii=False))
+    stale_gap = stale["competitor"]["analysis"]["gap_map"][0]
+    stale_gap.update(selected=True, priority="P0")
+    stale["competitor"]["analysis_stale"] = True
+    service._commit_workflow_action(
+        project_dir=project_dir,
+        original=original,
+        data=stale,
+        action="scan_competitors",
+        operator="workflow-user",
+        comment="测试：保留原有切口后重新分析",
+    )
+
+    retry_gap = {
+        "scene": "夜间评论提及的困扰",
+        "evidence": "评论提及半夜醒来",
+        "opportunity": "核对竞品是否回答相关疑问",
+        "suggested_priority": "P1",
+        "item_ids": ["c003", "c001"],
+    }
+
+    class RecoveringProvider(_ConcurrentCompetitorProvider):
+        def __init__(self, output):
+            super().__init__(output)
+            self.short_gap_retries = 0
+
+        async def text_chat(self, **kwargs):
+            if "找出没有充分回答的生活困扰" in kwargs["system_prompt"]:
+                self.short_gap_retries += 1
+                return SimpleNamespace(
+                    completion_text=json.dumps(
+                        {"gap_map": [retry_gap]}, ensure_ascii=False
+                    )
+                )
+            return await super().text_chat(**kwargs)
+
+    retry_output = _competitor_analysis_output()
+    retry_output["gap_map"] = []
+    provider = RecoveringProvider(retry_output)
+    _attach_models(service, [provider], current=provider)
+    retried = await service.analyze_competitors("workflow-user", project["project_id"])
+
+    gap = retried["competitor"]["analysis"]["gap_map"][0]
+    assert provider.short_gap_retries == 1
+    assert not retried["competitor"]["analysis_stale"]
+    assert gap["selected"] is True and gap["priority"] == "P0"
+
+
+@pytest.mark.asyncio
+async def test_failed_competitor_scan_keeps_saved_report_and_gap_selection(
+    tmp_path, monkeypatch
+):
+    from astrbot.dashboard.services import pharma_competitor
+
+    service = PharmaTranslatorService(tmp_path)
+    project = await _competitor_project(service, monkeypatch)
+    project_dir, original = service._read_owned_project_with_dir(
+        "workflow-user", project["project_id"]
+    )
+    saved = json.loads(json.dumps(original, ensure_ascii=False))
+    saved["competitor"]["analysis"] = {
+        "gap_map": [
+            {
+                "gap_id": "G1",
+                "scene": "已复核缺口",
+                "selected": True,
+                "priority": "P0",
+                "suggested_priority": "P0",
+                "item_ids": ["c003"],
+            }
+        ],
+        "user_voices": [{"item_id": "c003", "quote": "已有评论"}],
+    }
+    saved["competitor"]["analyzed_at"] = "2026-12-20T12:00:00Z"
+    service._commit_workflow_action(
+        project_dir=project_dir,
+        original=original,
+        data=saved,
+        action="analyze_competitors",
+        operator="workflow-user",
+        comment="测试：已有分析报告",
+    )
+    before = service.get_project("workflow-user", project["project_id"])["competitor"]
+
+    async def failed_collect(*_args, **_kwargs):
+        raise pharma_competitor.CompetitorCollectError(
+            "采集服务连接中断", status_code=502
+        )
+
+    monkeypatch.setattr(pharma_competitor, "collect_tikhub", failed_collect)
+    with pytest.raises(PharmaTranslatorError, match="采集服务连接中断"):
+        await service.scan_competitors(
+            "workflow-user",
+            project["project_id"],
+            mode="deep",
+            platforms=["taobao", "jd"],
+            keywords=["产品名"],
+        )
+
+    after = service.get_project("workflow-user", project["project_id"])["competitor"]
+    assert after == before
 
 
 @pytest.mark.asyncio
@@ -1313,8 +1770,7 @@ async def test_direct_dimensions_keep_multiline_ingredients_and_positive_audienc
     project = await _dimension_project(service)
     fields = {field["field_code"]: field for field in project["fields"]}
     assert (
-        not fields["ingredients"]["critical"]
-        and not fields["manufacturer"]["critical"]
+        not fields["ingredients"]["critical"] and not fields["manufacturer"]["critical"]
     )
     dimensions = {item["dimension_id"]: item["items"] for item in project["dimensions"]}
     assert "淫羊藿" in dimensions["ingredients"][0]["text"]
@@ -1393,12 +1849,6 @@ async def test_rx_public_content_is_persisted_as_compliance_block(
     )
     project = await _pass_literature(service, project)
     project = await _pass_competitor(service, project, monkeypatch)
-    project = _workflow_action(
-        service,
-        project,
-        "confirm_scenes",
-        {"scenes": project["scenes"]},
-    )
     project = await _pass_compliance_filter(service, project)
 
     project = _workflow_action(
@@ -1470,7 +1920,7 @@ async def test_invalid_numeric_workflow_payloads_return_business_errors(
     tmp_path: Path, monkeypatch
 ):
     service = PharmaTranslatorService(tmp_path)
-    project = await _new_project(service)
+    project = await _new_evidence_project(service)
 
     with pytest.raises(PharmaTranslatorError, match="返工目标步骤必须为整数"):
         _workflow_action(
@@ -1489,12 +1939,6 @@ async def test_invalid_numeric_workflow_payloads_return_business_errors(
     )
     project = await _pass_literature(service, project)
     project = await _pass_competitor(service, project, monkeypatch)
-    project = _workflow_action(
-        service,
-        project,
-        "confirm_scenes",
-        {"scenes": project["scenes"]},
-    )
     project = await _pass_compliance_filter(service, project)
     with pytest.raises(PharmaTranslatorError, match="内容数量必须为整数"):
         _workflow_action(
@@ -1738,15 +2182,12 @@ async def test_literature_ingredients_keep_all_main_and_auxiliary_items(tmp_path
         service, project, "confirm_profile", {"fields": _confirm_all_fields(project)}
     )
     dimensions = project["dimensions"]
-    seed = next(
-        item for dimension in dimensions for item in dimension["items"]
-    )
+    seed = next(item for dimension in dimensions for item in dimension["items"])
     ingredient_text = (
         "【成份】皂矾、沙棘、鹿茸、干姜、甘草、大枣、丹参、当归、黄芪、党参、"
         "熟地黄、枸杞子。辅料：蔗糖、维生素C。\n【性状】本品为棕色液体。"
     )
     for dimension in dimensions:
-        items = dimension["items"]
         if dimension["dimension_id"] == "ingredients":
             dimension["items"] = [
                 {**seed, "text": ingredient_text, "source_text": ingredient_text},
@@ -1841,7 +2282,7 @@ async def test_literature_upload_pdf_docx_and_validation(tmp_path: Path):
 
 @pytest.mark.asyncio
 async def test_literature_match_three_color_labels(tmp_path: Path):
-    """第二层：优先文献源命中评强证据，说明书人工校对最高弱证据，无引用为无证据。"""
+    """仅有说明书时为弱证据，新增独立文献后按合计数量重新分级。"""
     service = PharmaTranslatorService(tmp_path)
     project = await _literature_ready_project(service)
 
@@ -1863,7 +2304,7 @@ async def test_literature_match_three_color_labels(tmp_path: Path):
     assert approval_type_claim["evidence_level"] == "weak"
     assert approval_type_claim["citations"] == []
 
-    # 匹配后文献来源锁定：新项目先上传临床研究文献再匹配，功效卖点升级为强证据
+    # 构造含夸大宣称的独立项目，验证多份文献与禁用规则。
     project = await _new_project(service)
     fields = _confirm_all_fields(project)
     for field in fields:
@@ -1878,9 +2319,13 @@ async def test_literature_match_three_color_labels(tmp_path: Path):
             (
                 "RCT研究.pdf",
                 _pdf_bytes(
-                    "随机双盲对照试验证实：安神补脑液生精补髓，益气养血，强脑安神。"
+                    "随机双盲对照试验证实：安神补脑液生精补髓，益气养血，强脑安神。 PMID:12345678"
                 ),
-            )
+            ),
+            (
+                "独立临床研究.txt",
+                "临床试验结论：生精补髓，益气养血，强脑安神。DOI:10.1234/test.2".encode(),
+            ),
         ],
         doc_kind="clinical",
     )
@@ -1893,6 +2338,7 @@ async def test_literature_match_three_color_labels(tmp_path: Path):
         if claim["claim_type"] == "efficacy" and claim["text"].startswith("生精补髓")
     )
     assert efficacy["evidence_level"] == "strong"
+    assert efficacy["evidence_summary"]["verified_primary"] == 2
     assert any(
         citation["source_kind"] == "clinical" for citation in efficacy["citations"]
     )
@@ -1972,7 +2418,8 @@ async def test_confirm_literature_gates_and_unusable_library(tmp_path: Path):
     claims = [
         {
             **claim,
-            "accepted": claim["evidence_level"] in {"strong", "weak"},
+            "accepted": not claim.get("restrictive_audience")
+            and claim["evidence_level"] in {"strong", "weak"},
         }
         for claim in project["literature_claims"]
     ]
@@ -2051,7 +2498,8 @@ async def _signed_literature_project(service: PharmaTranslatorService) -> dict:
     claims = [
         {
             **claim,
-            "accepted": claim["evidence_level"] in {"strong", "weak"}
+            "accepted": not claim.get("restrictive_audience")
+            and claim["evidence_level"] in {"strong", "weak"}
             and bool(claim["citations"]),
         }
         for claim in project["literature_claims"]
@@ -2155,7 +2603,13 @@ def test_content_footnotes_dedupe_and_url():
             "claim_no": "F02",
             "citations": [{"source_label": "RCT研究.pdf", "page_no": 2, "url": ""}],
         },
-        {"claim_id": "c3", "claim_no": "F03", "source_label": "说明书", "page_no": 1},
+        {
+            "claim_id": "c3",
+            "claim_no": "F03",
+            "source_label": "说明书",
+            "source_text": "说明书原文",
+            "page_no": 1,
+        },
     ]
     footnotes = PharmaTranslatorService._content_footnotes(claims)
     assert [item["index"] for item in footnotes] == [1, 2, 3]
@@ -2177,7 +2631,7 @@ async def test_literature_match_tiers(tmp_path: Path):
     )
     notice = project["literature"]["tier_notice"]
     assert "PubMed 补证未执行" in notice
-    assert "CNKI" in notice
+    assert "CNKI" not in notice
     assert project["literature"]["tier"] == "standard"
 
 
@@ -2223,11 +2677,12 @@ async def test_literature_match_uses_local_knowledge_base(tmp_path: Path):
         for citation in efficacy["citations"]
         if citation["source_channel"] == "knowledge_base"
     ]
-    # 药典/标准不是功效卖点的优先文献源；有命中即至少为弱证据
+    # 药典库与说明书各自支持同一卖点，合计两条。
     assert kb_citations
     assert kb_citations[0]["source_kind"] == "pharmacopoeia"
     assert "企业药典库" in kb_citations[0]["source_label"]
-    assert efficacy["evidence_level"] == "weak"
+    assert efficacy["evidence_level"] == "strong"
+    assert efficacy["evidence_summary"]["documents"] == 2
 
 
 @pytest.mark.asyncio
@@ -2303,10 +2758,11 @@ async def test_literature_match_ai_analysis_applies_guardrails(tmp_path: Path):
     assert not efficacy_after.get("ai_adjusted")
     assert efficacy_after["ai_analysis"]["suggested_level"] == "strong"
     assert "kimi" in efficacy_after["ai_analysis"]["model_provider"]
-    # 模型建议文案覆盖判定说明与表述边界（不动等级）
-    assert efficacy_after["verdict_note"] == "说明书原文直接引用"
-    assert efficacy_after["expression_rule"] == "仅按说明书功效表述，禁延伸具体病症"
-    assert efficacy_after["triple_card"]["verdict_note"] == "说明书原文直接引用"
+    # 模型建议未被采纳时，判定说明和话术须跟随最终等级
+    assert "弱化表述" in efficacy_after["verdict_note"]
+    assert (
+        efficacy_after["triple_card"]["verdict_note"] == efficacy_after["verdict_note"]
+    )
 
     otc_after = claims[otc["claim_no"]]
     # 说明书载明的卖点：AI 判 none 也只能下调到 🟡 弱证据
@@ -2319,9 +2775,7 @@ async def test_literature_match_ai_analysis_applies_guardrails(tmp_path: Path):
     assert "ai_analysis" not in approval_after
     assert approval_after["evidence_level"] == "weak"
     # 未获模型建议的卖点回退为确定性判定说明
-    assert approval_after["verdict_note"] == (
-        "有引用但非优先源或覆盖度不足，可用但需弱化表述"
-    )
+    assert approval_after["verdict_note"] == "仅有 1 条独立证据，须弱化表述"
     # 每条卖点匹配后都有判定说明与表述边界（对齐三色标签表）
     assert all(c["verdict_note"] and c["expression_rule"] for c in claims.values())
 
@@ -2355,7 +2809,7 @@ async def test_literature_match_ai_analysis_applies_guardrails(tmp_path: Path):
     otc_lit = next(
         c for c in restored["literature_claims"] if c["claim_id"] == otc["claim_id"]
     )
-    assert otc_lit["verdict_note"] == ("有引用但非优先源或覆盖度不足，可用但需弱化表述")
+    assert otc_lit["verdict_note"] == "仅有 1 条独立证据，须弱化表述"
     assert otc_lit["disposal"] == ""
     assert "disposal" not in otc_final["triple_card"]
 
@@ -2377,7 +2831,7 @@ async def test_literature_match_ai_failure_keeps_deterministic_results(tmp_path:
     assert efficacy["evidence_level"] == "weak"
     assert "ai_analysis" not in efficacy
     # 模型不可用时仍输出确定性判定说明/表述边界
-    assert efficacy["verdict_note"] == "有引用但非优先源或覆盖度不足，可用但需弱化表述"
+    assert efficacy["verdict_note"] == "仅有 1 条独立证据，须弱化表述"
     assert efficacy["expression_rule"]
 
 
@@ -2511,7 +2965,7 @@ OTC
 
 
 async def _drive_to_step3(service: PharmaTranslatorService) -> dict:
-    project = await _new_project(service)
+    project = await _new_evidence_project(service)
     return _workflow_action(
         service,
         project,
@@ -2521,124 +2975,240 @@ async def _drive_to_step3(service: PharmaTranslatorService) -> dict:
 
 
 @pytest.mark.asyncio
-async def test_scene_engine_generates_standard_template_candidates(
-    tmp_path: Path, monkeypatch
+async def test_competitor_confirmation_preserves_restriction_wording_without_inference(
+    tmp_path: Path,
 ):
-    """场景翻译引擎：四层流程 + 标准模板，仅使用已验证（🟢/🟡）卖点。"""
     service = PharmaTranslatorService(tmp_path)
-    project = await _drive_to_step3(service)
-    assert project["scenes"] == []
-
-    project = await _pass_literature(service, project)
-    assert project["workflow"]["current_step"] == 4
-    assert project["scenes"] == []
-    project = await _pass_competitor(service, project, monkeypatch)
-    assert project["workflow"]["current_step"] == 5
-    scenes = project["scenes"]
-    assert 8 <= len(scenes) <= 12
-    assert [scene["scene_no"] for scene in scenes] == [
-        f"S{index:02d}" for index in range(1, len(scenes) + 1)
-    ]
-    assert sum(1 for scene in scenes if scene["selected"]) <= 5
-
-    valid_claim_ids = {claim["claim_id"] for claim in project["claims"]}
-    for scene in scenes:
-        # 标准模板字段完整
-        for key in (
-            "target_audience",
-            "time_of_day",
-            "location",
-            "trigger_event",
-            "core_pain",
-            "inner_monologue",
-            "content_hook",
-            "keywords_notice",
-        ):
-            assert scene[key], (scene["scene_no"], key)
-        assert scene["search_keywords"]
-        assert scene["trust_anchors"]
-        assert scene["generation_mode"] == "deterministic_rules"
-        # 关联卖点全部来自已验证卖点，且只含 🟢/🟡
-        assert scene["linked_claims"]
-        for linked in scene["linked_claims"]:
-            assert linked["claim_id"] in valid_claim_ids
-            assert linked["evidence_level"] in {"strong", "weak"}
-            assert linked["marker"] in {"🟢", "🟡"}
-            assert linked["claim_no"].startswith("F")
-        # 未导入用户原话时如实提示，不伪造评论
-        assert scene["user_voices"] == []
-        assert "未导入平台真实用户原话" in scene["user_voices_notice"]
-
-    # 第一层症状解构：说明书“失眠”翻译成睡眠场景簇的生活化关键词
-    sleep_scenes = [scene for scene in scenes if scene["cluster"] == "sleep"]
-    assert sleep_scenes
-    assert "睡不着" in sleep_scenes[0]["symptom_keywords"]
-    assert sleep_scenes[0]["inner_monologue"]
-    # 人群画像标注说明书人群锚点（本例说明书无适用人群字段，锚点为空）
-    assert sleep_scenes[0]["audience_scope"]["claim_nos"] == []
-
-
-@pytest.mark.asyncio
-async def test_scene_confirmation_records_priority_note_and_deleted(
-    tmp_path: Path, monkeypatch
-):
-    """Step 5 人工确认节点：输出选定清单+强打/弱打/删除批注凭证。"""
-    service = PharmaTranslatorService(tmp_path)
-    project = await _drive_to_step3(service)
-    project = await _pass_literature(service, project)
-    project = await _pass_competitor(service, project, monkeypatch)
-    scenes = project["scenes"]
-
-    payload = []
-    for index, scene in enumerate(scenes):
-        payload.append(
+    project = await _literature_ready_project(service)
+    efficacy = {
+        "claim_id": "claim-efficacy-positive",
+        "claim_no": "F01",
+        "claim_type": "efficacy",
+        "text": "消炎止痒",
+        "source_field": "indications",
+        "source_text": "功能主治：消炎止痒。",
+        "source_channel": "leaflet",
+        "literature_confirmed": True,
+        "accepted": True,
+        "evidence_level": "strong",
+        "citations": [
             {
-                "scene_id": scene["scene_id"],
-                "selected": index < 2,
-                "priority": "strong" if index == 0 else "",
-                "note": "重点投放" if index == 0 else "",
-                "deleted": index == len(scenes) - 1,
-            }
-        )
-    project = _workflow_action(
-        service, project, "confirm_scenes", {"scenes": payload}, comment="市场勾选"
+                "source_channel": "leaflet",
+                "document_key": "leaflet-document",
+                "excerpt": "功能主治：消炎止痒。",
+            },
+            {
+                "source_channel": "uploaded",
+                "document_key": "clinical-document",
+                "excerpt": "临床研究观察消炎止痒。",
+            },
+        ],
+    }
+    restriction = {
+        "claim_id": "claim-audience-restriction",
+        "claim_no": "F02",
+        "claim_type": "audience",
+        "text": "【禁忌】孕妇禁用；【注意事项】过敏体质者慎用",
+        "source_field": "audience",
+        "source_channel": "leaflet",
+        "literature_confirmed": True,
+        "accepted": True,
+        "evidence_level": "strong",
+        "citations": [
+            {
+                "source_channel": "leaflet",
+                "document_key": "leaflet-document",
+                "excerpt": "【禁忌】孕妇禁用；【注意事项】过敏体质者慎用",
+            },
+            {
+                "source_channel": "uploaded",
+                "document_key": "clinical-document",
+                "excerpt": "【禁忌】孕妇禁用；【注意事项】过敏体质者慎用",
+            },
+        ],
+    }
+    project["claims"] = [efficacy, restriction]
+    project["literature_claims"] = [efficacy, restriction]
+    project["literature"]["matched_at"] = "2026-12-21T00:00:00Z"
+    project["workflow"]["current_step"] = 4
+    project["competitor"] = {
+        "items": [
+            {
+                "item_id": "review-1",
+                "kind": "review",
+                "platform": "jd",
+                "text": "半夜皮肤不舒服醒来，第二天上班担心没精神",
+                "likes": 200,
+            },
+            {
+                "item_id": "product-1",
+                "kind": "product",
+                "platform": "jd",
+                "title": "同类商品详情",
+                "text": "商品信息与使用说明",
+            },
+        ],
+        "analysis": {
+            "gap_map": [
+                {
+                    "gap_id": "G01",
+                    "scene": "夜间困扰",
+                    "opportunity": "待核对竞品是否回应夜间体验",
+                    "suggested_priority": "P0",
+                    "priority": "",
+                    "selected": False,
+                    "item_ids": ["review-1", "product-1"],
+                }
+            ],
+            "competitor_signals": [],
+        },
+        "analysis_stale": False,
+    }
+    service._write_project(
+        service._project_dir("workflow-user", project["project_id"]), project
     )
-    assert project["workflow"]["current_step"] == 6
-    first, last = project["scenes"][0], project["scenes"][-1]
-    assert first["status"] == "confirmed"
-    assert first["priority"] == "strong" and first["note"] == "重点投放"
-    assert last["status"] == "deleted" and last["deleted"]
-    receipt = project["audit_events"][-1]["comment"]
-    assert "场景选定" in receipt and "强打" in receipt and "删除" in receipt
-    assert scenes[0]["scene_no"] in receipt
+
+    saved = _workflow_action(
+        service,
+        project,
+        "confirm_competitor",
+        {"gaps": [{"gap_id": "G01", "selected": True, "priority": "P0"}]},
+    )
+    assert saved["workflow"]["current_step"] == 5
+    assert saved["competitor"]["confirmed_at"]
+    assert len(saved["scenes"]) < 8
+    assert all(len(scene.get("user_voices") or []) < 6 for scene in saved["scenes"])
+    audience = next(
+        claim for claim in saved["claims"] if claim["claim_type"] == "audience"
+    )
+    original = next(
+        claim for claim in project["claims"] if claim["claim_type"] == "audience"
+    )
+    assert audience["text"] == original["text"]
+    assert audience["source_field"] == original["source_field"]
+    assert not audience.get("medical_confirmed")
 
 
 @pytest.mark.asyncio
-async def test_scene_confirmation_rejects_selected_deleted(
-    tmp_path: Path, monkeypatch
+async def test_competitor_confirmation_preserves_restriction_fields_without_inference(
+    tmp_path: Path,
 ):
     service = PharmaTranslatorService(tmp_path)
-    project = await _drive_to_step3(service)
-    project = await _pass_literature(service, project)
-    project = await _pass_competitor(service, project, monkeypatch)
-    scenes = project["scenes"]
-    payload = [
-        {
-            "scene_id": scene["scene_id"],
-            "selected": True,
-            "deleted": index == 0,
-        }
-        for index, scene in enumerate(scenes)
-    ]
-    with pytest.raises(PharmaTranslatorError, match="已标记删除，不能同时被选定"):
-        _workflow_action(service, project, "confirm_scenes", {"scenes": payload})
+    project = await _literature_ready_project(service)
+    positive_efficacy = {
+        "claim_id": "claim-efficacy-positive",
+        "claim_no": "F01",
+        "claim_type": "efficacy",
+        "text": "消炎止痒",
+        "source_field": "indications",
+        "source_text": "功能主治：消炎止痒。",
+        "source_channel": "leaflet",
+        "literature_confirmed": True,
+        "accepted": True,
+        "evidence_level": "strong",
+        "citations": [
+            {
+                "source_channel": "leaflet",
+                "document_key": "leaflet-document",
+                "excerpt": "功能主治：消炎止痒。",
+            },
+            {
+                "source_channel": "uploaded",
+                "document_key": "clinical-document",
+                "excerpt": "临床研究观察消炎止痒。",
+            },
+        ],
+    }
+    restrictive_audience = {
+        "claim_id": "claim-audience-restriction",
+        "claim_no": "F02",
+        "claim_type": "audience",
+        "text": "孕妇",
+        "source_field": "contraindications",
+        "source_channel": "leaflet",
+        "literature_confirmed": True,
+        "accepted": True,
+        "evidence_level": "strong",
+        "citations": [
+            {
+                "source_channel": "leaflet",
+                "document_key": "leaflet-document",
+                "excerpt": "【禁忌】孕妇禁用；【注意事项】过敏体质者慎用",
+            },
+            {
+                "source_channel": "uploaded",
+                "document_key": "clinical-document",
+                "excerpt": "【禁忌】孕妇禁用；【注意事项】过敏体质者慎用",
+            },
+        ],
+    }
+    project["claims"] = [positive_efficacy, restrictive_audience]
+    project["literature_claims"] = [positive_efficacy, restrictive_audience]
+    project["literature"]["matched_at"] = "2026-12-21T00:00:00Z"
+    project["workflow"]["current_step"] = 4
+    project["competitor"] = {
+        "items": [
+            {
+                "item_id": "review-1",
+                "kind": "review",
+                "platform": "jd",
+                "text": "半夜皮肤不舒服醒来，第二天上班担心没精神",
+                "likes": 200,
+            },
+            {
+                "item_id": "product-1",
+                "kind": "product",
+                "platform": "jd",
+                "title": "同类商品详情",
+                "text": "商品信息与使用说明",
+            },
+        ],
+        "analysis": {
+            "gap_map": [
+                {
+                    "gap_id": "G01",
+                    "scene": "夜间困扰",
+                    "opportunity": "待核对竞品是否回应夜间体验",
+                    "suggested_priority": "P0",
+                    "priority": "",
+                    "selected": False,
+                    "item_ids": ["review-1", "product-1"],
+                }
+            ],
+            "competitor_signals": [],
+        },
+        "analysis_stale": False,
+    }
+    service._write_project(
+        service._project_dir("workflow-user", project["project_id"]), project
+    )
+
+    saved = _workflow_action(
+        service,
+        project,
+        "confirm_competitor",
+        {"gaps": [{"gap_id": "G01", "selected": True, "priority": "P0"}]},
+    )
+    assert saved["workflow"]["current_step"] == 5
+    assert saved["competitor"]["confirmed_at"]
+    assert len(saved["scenes"]) < 8
+    assert all(len(scene.get("user_voices") or []) < 6 for scene in saved["scenes"])
+    audience = next(
+        claim for claim in saved["claims"] if claim["claim_type"] == "audience"
+    )
+    original = next(
+        claim for claim in project["claims"] if claim["claim_type"] == "audience"
+    )
+    assert audience["text"] == original["text"]
+    assert audience["source_field"] == original["source_field"]
+    assert not audience.get("medical_confirmed")
 
 
 @pytest.mark.asyncio
-async def test_user_voices_import_anchor_refresh_and_step_gate(
+async def test_user_voices_import_validation_deduplication_and_terminal_gate(
     tmp_path: Path, monkeypatch
 ):
-    """用户原话：带来源声明导入、场景锚点挂载、步骤门禁与去重。"""
+    """用户原话带来源声明导入，保留校验、去重和终止状态限制。"""
     service = PharmaTranslatorService(tmp_path)
     project = await _new_project(service)
     with pytest.raises(PharmaTranslatorError, match="请先完成产品档案确认"):
@@ -2683,21 +3253,9 @@ async def test_user_voices_import_anchor_refresh_and_step_gate(
         )
 
     project = await _pass_literature(service, project)
-    assert project["workflow"]["current_step"] == 4
-    assert project["scenes"] == []
     project = await _pass_competitor(service, project, monkeypatch)
-    assert project["workflow"]["current_step"] == 5
-    for scene in project["scenes"]:
-        assert 1 <= len(scene["user_voices"]) <= 3
-        assert scene["user_voices_notice"] == ""
-        assert all(voice["source"] for voice in scene["user_voices"])
-    # 症状重叠度高的原话优先挂载到睡眠场景
-    sleep_scene = next(
-        scene for scene in project["scenes"] if scene["cluster"] == "sleep"
-    )
-    assert any("睡不着" in voice["text"] for voice in sleep_scene["user_voices"])
-
-    # 第 5 步场景已生成、删除一条原话后，场景锚点同步刷新
+    assert project["workflow"]["current_step"] == 6
+    assert 8 <= len(project["scenes"]) <= 12
     voice_id = project["user_voices_pool"][0]["voice_id"]
     project = service.remove_user_voice(
         username="workflow-user",
@@ -2705,26 +3263,22 @@ async def test_user_voices_import_anchor_refresh_and_step_gate(
         voice_id=voice_id,
     )
     assert len(project["user_voices_pool"]) == 2
-    assert all(
-        voice["voice_id"] != voice_id
-        for scene in project["scenes"]
-        for voice in scene["user_voices"]
-    )
-
-    # 场景确认前仍可补充原话；场景确认后禁止再修改样本池
+    assert 8 <= len(project["scenes"]) <= 12
     project = service.add_user_voices(
         username="workflow-user",
         project_id=project["project_id"],
-        voices=[{"text": "场景确认前补充一条", "source": "知乎回答抽样（已授权）"}],
+        voices=[{"text": "补充导入另一条原评论", "source": "知乎回答抽样（已授权）"}],
     )
-    project = _workflow_action(
-        service, project, "confirm_scenes", {"scenes": project["scenes"]}
+    assert len(project["user_voices_pool"]) == 3
+    project["workflow"]["status"] = "terminated"
+    service._write_project(
+        service._project_dir("workflow-user", project["project_id"]), project
     )
-    with pytest.raises(PharmaTranslatorError, match="场景已确认"):
+    with pytest.raises(PharmaTranslatorError, match="已终止"):
         service.add_user_voices(
             username="workflow-user",
             project_id=project["project_id"],
-            voices=[{"text": "新增一条试试看", "source": "知乎回答抽样（已授权）"}],
+            voices=[{"text": "不应写入终止项目", "source": "知乎回答抽样（已授权）"}],
         )
 
 
@@ -3507,11 +4061,15 @@ async def test_leaflet_claims_weak_and_triple_cards_distinct(tmp_path: Path):
     claims = project["literature_claims"]
     for claim in claims:
         if not claim["citations"] and (
-            claim.get("source_text") or claim.get("source_label") or claim.get("page_no")
+            claim.get("source_text")
+            or claim.get("source_label")
+            or claim.get("page_no")
         ):
             assert claim["evidence_level"] == "weak"
     cards = [c["triple_card"] for c in claims if c.get("triple_card")]
-    violations = [card["violation_copy"] for card in cards if card.get("violation_copy")]
+    violations = [
+        card["violation_copy"] for card in cards if card.get("violation_copy")
+    ]
     assert len(violations) == len(set(violations))
     for card in cards:
         for source in card.get("citation_sources") or []:
@@ -3530,6 +4088,7 @@ async def test_stale_none_leaflet_claim_upgraded_and_confirmable(tmp_path: Path)
     target = next(c for c in project["literature_claims"] if c.get("source_label"))
     path = service._project_dir("workflow-user", project["project_id"]) / "project.json"
     data = json.loads(path.read_text(encoding="utf-8"))
+    data["literature"].pop("evidence_version", None)
     for claim in data["literature_claims"]:
         if claim["claim_id"] == target["claim_id"]:
             claim["evidence_level"] = "none"
@@ -3557,3 +4116,486 @@ async def test_stale_none_leaflet_claim_upgraded_and_confirmable(tmp_path: Path)
     )
     assert result["workflow"]["current_step"] == 4
     assert any(c["claim_id"] == target["claim_id"] for c in result["claims"])
+
+
+@pytest.mark.asyncio
+async def test_literature_discovers_four_categories_from_uploaded_enterprise_sources(
+    tmp_path: Path,
+):
+    service = PharmaTranslatorService(tmp_path)
+    project = await _literature_ready_project(service)
+    text = (
+        "【核心成分】每片含甲成分5mg，采用低温提取工艺。\n"
+        "【临床试验结论】仅纳入成年志愿者，试验组与对照组未见显著差异。\n"
+        "【不适用人群】孕妇及哺乳期妇女。\n"
+        "【专利】发明专利ZL202010000001.1，不代表疗效保证。"
+    )
+    await service.add_literature(
+        username="workflow-user",
+        project_id=project["project_id"],
+        files=[("企业产品资料.txt", text.encode())],
+        doc_kind="other",
+    )
+    project = await service.run_literature_match(
+        username="workflow-user", project_id=project["project_id"]
+    )
+    discovered = [
+        claim
+        for claim in project["literature_claims"]
+        if claim.get("source_channel") == "uploaded"
+    ]
+    assert {claim["claim_type"] for claim in discovered} == {
+        "ingredients",
+        "efficacy",
+        "audience",
+        "endorsement",
+    }
+    for claim in discovered:
+        assert claim["product_name"] == "安神补脑液"
+        assert any(
+            cite["source_id"] == claim["source_id"]
+            and cite["doc_id"]
+            and cite["chunk_id"]
+            and cite["page_no"] == 1
+            for cite in claim["citations"]
+        )
+        assert claim["triple_card"]["citation_sources"][0]["labels"] == []
+    audience = next(claim for claim in discovered if claim["claim_type"] == "audience")
+    assert "不适用人群" in audience["text"]
+    efficacy = next(claim for claim in discovered if claim["claim_type"] == "efficacy")
+    assert "未见显著差异" in efficacy["text"]
+    assert project["literature"]["source_summary"]["uploaded_documents"] == 1
+    initial = {
+        (claim["claim_id"], claim["text"]) for claim in project["literature_claims"]
+    }
+    repeated = await service.run_literature_match(
+        username="workflow-user", project_id=project["project_id"]
+    )
+    assert {
+        (claim["claim_id"], claim["text"]) for claim in repeated["literature_claims"]
+    } == initial
+
+
+@pytest.mark.asyncio
+async def test_literature_category_kb_discovery_works_without_seed_claims(
+    tmp_path: Path, monkeypatch
+):
+    service = PharmaTranslatorService(tmp_path)
+    project = await _literature_ready_project(service)
+    directory, saved = service._read_owned_project_with_dir(
+        "workflow-user", project["project_id"]
+    )
+    saved["literature_claims"] = []
+    monkeypatch.setattr(
+        service, "_read_owned_project_with_dir", lambda *_: (directory, saved)
+    )
+    monkeypatch.setattr(service, "_build_literature_claims", lambda *_: [])
+    queries = []
+
+    async def retrieve(**kwargs):
+        queries.append(kwargs["query"])
+        return {
+            "results": [
+                {
+                    "chunk_id": "kb-special",
+                    "doc_id": "enterprise-patent",
+                    "kb_id": "kb-1",
+                    "kb_name": "企业文献库",
+                    "doc_name": "专利证书",
+                    "score": 0.9,
+                    "content": "【专利】本产品工艺专利号ZL202010000009.9。",
+                    "metadata": {"page_no": 8},
+                }
+            ]
+        }
+
+    service.core_lifecycle = SimpleNamespace(
+        kb_manager=SimpleNamespace(retrieve=retrieve)
+    )
+    result = await service.run_literature_match(
+        username="workflow-user",
+        project_id=project["project_id"],
+        kb_ids=["kb-1"],
+    )
+    assert len(queries) == 4
+    assert all(query.startswith("安神补脑液 ") for query in queries)
+    assert any("不适用人群" in query for query in queries)
+    assert any("专利" in query for query in queries)
+    claims = [
+        claim
+        for claim in result["literature_claims"]
+        if claim.get("source_channel") == "knowledge_base"
+    ]
+    assert len(claims) == 1
+    citation = next(
+        cite
+        for cite in claims[0]["citations"]
+        if cite["source_channel"] == "knowledge_base"
+    )
+    assert citation["doc_id"] == "enterprise-patent"
+    assert citation["chunk_id"] == "kb-special"
+    assert citation["page_no"] == 8
+    assert result["literature"]["source_summary"]["knowledge_base_chunks"] == 1
+
+
+@pytest.mark.asyncio
+async def test_literature_kb_failure_keeps_sources_and_exposes_warning(tmp_path: Path):
+    service = PharmaTranslatorService(tmp_path)
+    project = await _literature_ready_project(service)
+    result = await service.run_literature_match(
+        username="workflow-user",
+        project_id=project["project_id"],
+        kb_ids=["missing"],
+    )
+    assert result["literature_claims"]
+    assert "不可用" in result["literature"]["kb_warning"]
+    assert "未配置生成模型" in result["literature"]["extraction_notice"]
+
+
+@pytest.mark.asyncio
+async def test_literature_reports_pages_with_no_extractable_text(
+    tmp_path: Path, monkeypatch
+):
+    service = PharmaTranslatorService(tmp_path)
+    project = await _literature_ready_project(service)
+    monkeypatch.setattr(
+        service,
+        "_extract_pdf_text",
+        lambda _: [
+            {"page_no": 1, "text": "【工艺】低温提取。"},
+            {"page_no": 2, "text": ""},
+        ],
+    )
+    uploaded = await service.add_literature(
+        username="workflow-user",
+        project_id=project["project_id"],
+        files=[("部分扫描文献.pdf", _pdf_bytes("文本页"))],
+        doc_kind="other",
+    )
+    assert uploaded["literature"]["documents"][0]["unreadable_pages"] == [2]
+    matched = await service.run_literature_match(
+        username="workflow-user", project_id=project["project_id"]
+    )
+    assert "2 页未识别到文字" in matched["literature"]["extraction_notice"]
+
+
+@pytest.mark.asyncio
+async def test_one_click_supplement_stores_both_groups_and_reanalysis_survives_reload(
+    tmp_path, monkeypatch
+):
+    from astrbot.dashboard.services import pharma_competitor
+
+    service = PharmaTranslatorService(tmp_path)
+    project = await _competitor_project(service, monkeypatch)
+    project_id = project["project_id"]
+    analysis_output = _competitor_analysis_output()
+    analysis_output.update(
+        gap_map=[
+            {
+                "scene": "夜间评价中的困扰",
+                "evidence": "评论提及半夜醒来",
+                "opportunity": "核对竞品是否回答相关疑问",
+                "suggested_priority": "P0",
+                "item_ids": ["c003", "c001"],
+            }
+        ],
+        sample_assessment={"sufficient": True, "note": "样本可供复核"},
+        content_heatmap=[
+            {"theme": "用户体验", "signal": "stable", "item_ids": ["c001"]}
+        ],
+        price_tiers=[
+            {
+                "tier": "C1",
+                "brand": "京东竞品",
+                "spec": "10g",
+                "price": "32.8",
+                "item_ids": ["c004"],
+            }
+        ],
+        our_position={"note": "按当前样本复核"},
+        competitor_signals=[],
+        radar_brands=[],
+    )
+    provider = _ConcurrentCompetitorProvider(analysis_output)
+    _attach_models(service, [provider], current=provider)
+    await service.analyze_competitors("workflow-user", project_id)
+    price = 32.8
+
+    async def collect(api, platforms, keywords, **options):
+        assert platforms == ["jd", "douyin"]
+        assert keywords == ["自选词"]
+        assert options["social_count"] == 5 and options["ecommerce_count"] == 1
+        assert options["supplement"]
+        return [
+            {
+                "platform": "jd",
+                "kind": "product",
+                "ref_id": "38",
+                "text": "京东商品",
+                "price": price,
+                "price_source": "商品详情",
+                "spec": "10g",
+            },
+            {
+                "platform": "douyin",
+                "kind": "post",
+                "ref_id": "61",
+                "text": "新增社交样本",
+            },
+        ], []
+
+    monkeypatch.setattr(pharma_competitor, "collect_justone", collect)
+    service.commerce_api.save({"just_api_key": "mock"})
+
+    async def supplement():
+        return (
+            await service.scan_competitors(
+                "workflow-user",
+                project_id,
+                mode="justone",
+                platforms=["jd", "douyin"],
+                keywords=["自选词"],
+                social_count=5,
+                ecommerce_count=1,
+                one_click_supplement=True,
+            )
+        )["competitor"]
+
+    c = await supplement()
+    assert c["analysis_stale"]
+    assert len(c["social_items"]) == 4 and len(c["ecommerce_items"]) == 1
+    assert not c["analysis"]["sample_assessment"]["supplement_completed"]
+    await service.analyze_competitors("workflow-user", project_id)
+    saved = service.get_project("workflow-user", project_id)["competitor"]
+    assert saved["analysis"]["sample_assessment"]["supplement_completed"]
+    assert not saved["analysis_stale"]
+    price = 42
+    updated = await supplement()
+    assert updated["scans"][-1]["added"] == 0 and updated["scans"][-1]["updated"] == 1
+    assert updated["analysis_stale"]
+    assert (
+        updated["ecommerce_items"][0]["item_id"] == c["ecommerce_items"][0]["item_id"]
+    )
+    assert updated["ecommerce_items"][0]["price"] == 42
+
+
+@pytest.mark.asyncio
+async def test_literature_append_invalidates_only_on_success_and_retains_earlier_files(
+    tmp_path: Path,
+):
+    svc = PharmaTranslatorService(tmp_path)
+    project = await _literature_ready_project(svc)
+    args = {"username": "workflow-user", "project_id": project["project_id"]}
+    source = "【工艺】采用低温提取工艺。".encode()
+    uploaded = await svc.add_literature(
+        **args, files=[("企业资料.txt", source)], doc_kind="other"
+    )
+    previous = uploaded["literature"]["documents"][0]["doc_id"]
+    first = await svc.run_literature_match(**args, tier="standard")
+    assert first["literature"]["matched_at"]
+    assert first["literature"]["tier"] == "standard"
+    directory = svc._project_dir(args["username"], args["project_id"])
+    for filename, content in [("同文献副本.txt", source), ("空文件.txt", b"")]:
+        with pytest.raises(PharmaTranslatorError):
+            await svc.add_literature(
+                **args, files=[(filename, content)], doc_kind="other"
+            )
+        assert svc.get_project(**args)["literature"] == first["literature"]
+    assert len(list((directory / "literature").iterdir())) == 1
+    second = await svc.add_literature(
+        **args,
+        files=[
+            ("企业资料.txt", "【含量】每支含成分甲5mg。".encode()),
+            ("重复.txt", source),
+        ],
+        doc_kind="testing",
+    )
+    lit = second["literature"]
+    assert [d["doc_kind"] for d in lit["documents"]] == ["other", "testing"]
+    assert lit["documents"][0]["doc_id"] == previous
+    assert len(list((directory / "literature").iterdir())) == 2
+    assert len(second["literature_upload_failures"]) == 1
+    assert lit["matched_at"] is None and lit["sources_changed"]
+    assert not lit.get("source_summary")
+    assert not lit.get("tier_notice") and not lit.get("extraction_notice")
+    assert all(not c["citations"] for c in second["literature_claims"])
+    with pytest.raises(PharmaTranslatorError, match="请先执行文献匹配"):
+        _workflow_action(
+            svc,
+            second,
+            "confirm_literature",
+            {"signoff": LITERATURE_SIGNOFF, "claims": first["literature_claims"]},
+        )
+    refreshed = await svc.run_literature_match(**args)
+    assert not refreshed["literature"].get("sources_changed")
+    assert refreshed["literature"]["source_summary"]["uploaded_documents"] == 2
+    facts = {c["text"] for c in refreshed["literature_claims"]}
+    assert {"采用低温提取工艺", "每支含成分甲5mg"} <= facts
+    assert not svc._literature_running
+
+
+@pytest.mark.asyncio
+async def test_optional_literature_kb_clearing_removes_old_claims_and_never_scans_all(
+    tmp_path: Path, monkeypatch
+):
+    svc = PharmaTranslatorService(tmp_path)
+    project = await _literature_ready_project(svc)
+    args = {"username": "workflow-user", "project_id": project["project_id"]}
+    calls = []
+
+    async def retrieve(**kwargs):
+        calls.append(kwargs["kb_ids"])
+        return {
+            "results": [
+                {
+                    "doc_name": "工艺记录",
+                    "kb_id": "one",
+                    "kb_name": "文献库",
+                    "doc_id": "method",
+                    "chunk_id": "c1",
+                    "content": "【工艺】采用专属低温提取工艺。",
+                    "metadata": {},
+                }
+            ]
+        }
+
+    svc.core_lifecycle = SimpleNamespace(kb_manager=SimpleNamespace(retrieve=retrieve))
+    monkeypatch.setattr(
+        svc, "_available_kb_ids", lambda: pytest.fail("不得自动查询全部知识库")
+    )
+    initial = await svc.run_literature_match(**args)
+    assert not calls and initial["literature"]["kb_ids"] == []
+    selected = await svc.run_literature_match(**args, kb_ids=["one", "one"])
+    assert calls and all(ids == ["one"] for ids in calls)
+    assert any("专属低温" in c["text"] for c in selected["literature_claims"])
+    calls.clear()
+    cleared = await svc.run_literature_match(**args, kb_ids=[], kb_names=[])
+    assert not calls and not cleared["literature"]["kb_auto"]
+    assert cleared["literature"]["source_summary"]["knowledge_base_chunks"] == 0
+    assert all("专属低温" not in c["text"] for c in cleared["literature_claims"])
+    assert all(
+        ref["source_channel"] != "knowledge_base"
+        for c in cleared["literature_claims"]
+        for ref in c["citations"]
+    )
+
+
+@pytest.mark.asyncio
+async def test_literature_source_edit_rejects_active_match_and_signed_project(
+    tmp_path: Path,
+):
+    svc = PharmaTranslatorService(tmp_path)
+    project = await _literature_ready_project(svc)
+    args = {"username": "workflow-user", "project_id": project["project_id"]}
+    with svc._literature_operation(**args):
+        with pytest.raises(PharmaTranslatorError, match="正在匹配"):
+            await svc.add_literature(
+                **args, files=[("文献.txt", b"test")], doc_kind="other"
+            )
+    signed = await _pass_literature(svc, project)
+    with pytest.raises(PharmaTranslatorError, match="第 3 步"):
+        await svc.add_literature(
+            **args, files=[("文献.txt", b"test")], doc_kind="other"
+        )
+    assert svc.get_project(**args)["literature_signoff"] == signed["literature_signoff"]
+    assert not svc._literature_running
+
+
+@pytest.mark.asyncio
+async def test_competitor_rework_preserves_collected_feedback(tmp_path, monkeypatch):
+    service = PharmaTranslatorService(tmp_path)
+    project = await _pass_literature(service, await _drive_to_step3(service))
+    project = await _pass_competitor(service, project, monkeypatch)
+    assert project["workflow"]["current_step"] == 6
+    saved = project["competitor"]["items"]
+    project = _workflow_action(
+        service, project, "rework", {"target_step": 3}, "补充核验来源"
+    )
+    assert project["competitor"]["items"] == saved
+    assert project["competitor"]["analysis_stale"]
+    assert not project["competitor"]["analysis"]["gap_map"]
+
+
+@pytest.mark.asyncio
+async def test_competitor_retries_release_slots_and_log_validation(
+    tmp_path, monkeypatch, caplog
+):
+    from astrbot.dashboard.services import pharma_translator_service as module
+
+    service = PharmaTranslatorService(tmp_path)
+    project = await _competitor_project(service, monkeypatch)
+    provider = _ConcurrentCompetitorProvider({})
+    _attach_models(service, [provider], current=provider)
+    calls = []
+    attempts = {}
+    output = _competitor_analysis_output()
+    output["gap_map"] = [
+        {
+            "scene": "夜间困扰",
+            "evidence": "半夜醒来",
+            "opportunity": "核对样本是否回答夜间困扰",
+            "item_ids": ["c003", "c001"],
+        }
+    ]
+
+    async def fake_stream(
+        candidate, prompt, instructions, remaining, fallback_timeout, **kwargs
+    ):
+        group = 1001 if "sample_assessment" in instructions else kwargs["max_tokens"]
+        calls.append((group, remaining, kwargs["first_chunk_timeout"]))
+        attempts[group] = attempts.get(group, 0) + 1
+        await asyncio.sleep(0.001)
+        if attempts[group] == 1:
+            if group == 1600:
+                return SimpleNamespace(completion_text="invalid-json")
+            raise TimeoutError("sensitive-provider-error")
+        return SimpleNamespace(completion_text=json.dumps(output, ensure_ascii=False))
+
+    monkeypatch.setattr(service, "_stream_text_chat", fake_stream)
+    analyzed = await service.analyze_competitors("workflow-user", project["project_id"])
+
+    # 扫描分析的四组先完成首轮，缺口随后消费完整结果。
+    assert len({group for group, _, _ in calls[:4]}) == 4
+    assert all(group != 3200 for group, _, _ in calls[:8])
+    assert [group for group, _, _ in calls[8:]] == [3200, 3200]
+    assert len(calls) == 10
+    for group in {group for group, _, _ in calls}:
+        group_calls = [call for call in calls if call[0] == group]
+        assert group_calls[0][1] == module.COMPETITOR_ANALYSIS_ATTEMPT_TIMEOUT
+        assert group_calls[1][1] == module.COMPETITOR_ANALYSIS_RETRY_TIMEOUT
+    assert calls[0][2] == module.COMPETITOR_FIRST_TOKEN_SECONDS
+    assert module.COMPETITOR_ANALYSIS_BUDGET < 330
+    assert "缺少 JSON 对象" in caplog.text
+    assert "阶段=模型请求" in caplog.text
+    assert "sensitive-provider-error" not in caplog.text
+    assert analyzed["competitor"]["analysis"]["gap_map"]
+
+
+@pytest.mark.asyncio
+async def test_competitor_invalid_gap_uses_report_fallback(tmp_path, monkeypatch):
+    from astrbot.dashboard.services import pharma_competitor_report as report
+
+    service = PharmaTranslatorService(tmp_path)
+    project = await _competitor_project(service, monkeypatch)
+    provider = _ConcurrentCompetitorProvider(_competitor_analysis_output())
+    _attach_models(service, [provider], current=provider)
+    fallback_calls = []
+
+    def sample_gaps(items, distribution, *, conservative=False):
+        fallback_calls.append((items, distribution, conservative))
+        return [
+            {
+                "scene": "待核对夜间困扰",
+                "evidence": "半夜醒来",
+                "opportunity": "待核对",
+                "item_ids": ["c003", "c001"],
+            }
+        ]
+
+    monkeypatch.setattr(report, "sample_gaps", sample_gaps)
+    analyzed = await service.analyze_competitors("workflow-user", project["project_id"])
+    assert len(fallback_calls) == 1
+    assert fallback_calls[0][0] and isinstance(fallback_calls[0][1], list)
+    assert fallback_calls[0][2] is True
+    assert analyzed["competitor"]["analysis"]["local_review"] is True
+    assert "缺口地图" in analyzed["competitor"]["analysis"]["incomplete_groups"]

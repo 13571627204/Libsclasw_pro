@@ -35,6 +35,7 @@ from astrbot.dashboard.services.log_service import LogService
 from astrbot.dashboard.services.open_api_service import OpenApiService
 from astrbot.dashboard.services.persona_service import PersonaService
 from astrbot.dashboard.services.pharma_translator_service import PharmaTranslatorService
+from astrbot.dashboard.services.commerce_api_service import CommerceApiService
 from astrbot.dashboard.services.platform_service import PlatformService
 from astrbot.dashboard.services.plugin_page_service import PluginPageService
 from astrbot.dashboard.services.plugin_service import PluginService
@@ -108,6 +109,7 @@ def create_dashboard_asgi_app(
     app.state.jwt_secret = jwt_secret
     app.state.dashboard_static_folder = static_folder
     log_broker = getattr(core_lifecycle, "log_broker", None) or LogBroker()
+    commerce_api = CommerceApiService()
     app.state.services = SimpleNamespace(
         config_profiles=ConfigProfileService(core_lifecycle, db),
         config_display=ConfigDisplayService(core_lifecycle),
@@ -129,7 +131,10 @@ def create_dashboard_asgi_app(
         platforms=PlatformService(core_lifecycle),
         providers=ProviderConfigService(core_lifecycle),
         personas=PersonaService(core_lifecycle),
-        pharma_translator=PharmaTranslatorService(core_lifecycle=core_lifecycle),
+        pharma_translator=PharmaTranslatorService(
+            core_lifecycle=core_lifecycle, commerce_api=commerce_api
+        ),
+        commerce_api=commerce_api,
         plugins=PluginService(core_lifecycle, core_lifecycle.plugin_manager),
         plugin_pages=PluginPageService(
             core_lifecycle.plugin_manager,

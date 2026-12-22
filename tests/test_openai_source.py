@@ -2152,3 +2152,25 @@ async def test_query_filters_empty_list_content_assistant_message(monkeypatch):
         assert messages[1] == {"role": "user", "content": "again"}
     finally:
         await provider.terminate()
+
+
+@pytest.mark.parametrize("bad_id", [None, "", "   "])
+def test_sanitize_rejects_blank_tool_pairs(bad_id):
+    valid = {"id": "call_ok", "type": "function"}
+    result = {"role": "tool", "tool_call_id": "call_ok", "content": "ok"}
+    payload = {
+        "messages": [
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [{"id": bad_id}, valid],
+            },
+            {"role": "tool", "tool_call_id": bad_id, "content": "invalid"},
+            result,
+        ]
+    }
+    ProviderOpenAIOfficial._sanitize_assistant_messages(payload)
+    assert payload["messages"] == [
+        {"role": "assistant", "content": None, "tool_calls": [valid]},
+        result,
+    ]

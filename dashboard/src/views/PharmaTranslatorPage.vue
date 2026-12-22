@@ -26,12 +26,12 @@
       <div class="hero-main">
         <div class="hero-eyebrow">
           <v-icon icon="mdi-shield-check-outline" size="16" />
-          原文追溯 · 七步工作流 · 人工审批后交付
+          原文追溯 · 六步工作流 · 人工审批后交付
         </div>
         <h1>药译言<em>·</em>药企 C 端内容翻译器</h1>
         <p>
           从说明书
-          OCR、文献来源、消费者场景、竞品内容扫描、合规过滤到内容与合规审批，
+          OCR、文献来源、竞品内容扫描、合规过滤到内容与合规审批，
           每个产品事实均须关联原文或已确认 Claim,系统不会补写无证据事实。
         </p>
         <ul class="hero-pillars">
@@ -63,7 +63,7 @@
       </div>
     </section>
 
-    <nav class="workflow-strip" aria-label="七步业务流程">
+    <nav class="workflow-strip" aria-label="六步业务流程">
       <button
         v-for="(step, index) in visibleWorkflowSteps"
         :key="step.title"
@@ -274,10 +274,10 @@
         <button
           type="button"
           class="result-step-nav-arrow"
-          :disabled="!canVisitStep(activeStep - 1)"
+          :disabled="!previousStep || !canVisitStep(previousStep)"
           aria-label="上一步"
           title="上一步"
-          @click="selectStep(activeStep - 1)"
+          @click="previousStep && selectStep(previousStep)"
         >
           <v-icon icon="mdi-chevron-left" size="18" />
           <span>上一步</span>
@@ -307,10 +307,10 @@
         <button
           type="button"
           class="result-step-nav-arrow"
-          :disabled="!canVisitStep(activeStep + 1)"
+          :disabled="!nextStep || !canVisitStep(nextStep)"
           aria-label="下一步"
           title="下一步"
-          @click="selectStep(activeStep + 1)"
+          @click="nextStep && selectStep(nextStep)"
         >
           <span>下一步</span>
           <v-icon icon="mdi-chevron-right" size="18" />
@@ -352,6 +352,16 @@
           >
         </template>
       </v-alert>
+
+      <CompetitorSourceDialog
+        v-if="competitorPreview"
+        :item="competitorPreview"
+        :items="competitor?.items || []"
+        :platform="competitorPlatformLabel(competitorPreview.platform)"
+        :kind="competitorKindLabel(competitorPreview.kind)"
+        :collected="competitorPreview.collected_at ? formatDateTime(competitorPreview.collected_at) : ''"
+        @close="competitorPreviewId = ''"
+      />
 
       <div
         :class="{ 'step-view-only': stepViewOnly }"
@@ -546,7 +556,7 @@
               <div>
                 <strong>现有渠道</strong>
                 <small
-                  >可选：上传渠道资料（JPG、PNG、PDF），按原文分析医院、药店、诊所、药品零售商、药品批发商；无资料可直接进入下一步</small
+                  >系统根据品名与说明书中的销售、购药信息自动识别渠道。确认档案时会重新核对，并将有依据的渠道用于内容规划。</small
                 >
               </div>
             </div>
@@ -555,40 +565,46 @@
                 v-for="category in channelCategories"
                 :key="category"
                 size="x-small"
-                :color="channelHitForCategory(category) ? 'success' : undefined"
-                :variant="channelHitForCategory(category) ? 'tonal' : 'outlined'"
+                :color="identifiedChannels.has(category) ? 'success' : undefined"
+                :variant="identifiedChannels.has(category) ? 'tonal' : 'outlined'"
                 >{{ category }}</v-chip
               >
             </div>
             <template v-if="channelEvidenceItems.length">
               <div
                 v-for="item in channelEvidenceItems"
-                :key="item.item_id || item.text"
+                :key="item.item_id || item.text || item.value"
                 class="evidence-line"
               >
-                <span
-                  ><v-icon icon="mdi-file-document-outline" size="15" />{{
-                    item.page_no ? `第 ${item.page_no} 页` : "无页码"
-                  }}</span
-                >
-                <span :title="item.source_text"
-                  >{{ item.text }}：{{ item.source_text }}</span
-                >
+                <strong>{{ item.text || item.value }}</strong>
+                <div>
+                  <span>{{ item.source_text }}</span>
+                  <small>
+                    {{ item.source_label || (item.source_field === "channel_material" ? "渠道资料" : "产品档案") }}
+                    <template v-if="item.page_no"> · 第 {{ item.page_no }} 页</template>
+                    <template v-if="item.confirmed !== true"> · 待确认档案</template>
+                  </small>
+                </div>
               </div>
             </template>
             <div v-else class="empty-state compact">
-              当前确认资料没有可用内容，不进行推断。
+              暂未识别到明确的销售渠道。<template v-if="!readOnly && currentStep === 1">可补充渠道资料或直接确认档案。</template>
             </div>
-            <div v-if="!readOnly" class="channel-upload-row">
+            <small
+              v-if="!readOnly && currentStep === 1 && project.channel_analysis?.filename"
+            >
+              当前补充资料《{{ project.channel_analysis.filename }}》。再次分析将替换这份资料，保留品名和说明书中的渠道依据。
+            </small>
+            <div v-if="!readOnly && currentStep === 1" class="channel-upload-row">
               <v-file-input
                 v-model="channelFile"
                 accept=".jpg,.jpeg,.png,.pdf"
-                label="渠道资料文件（JPG / PNG / PDF）"
+                label="补充渠道资料（可选，JPG / PNG / PDF）"
                 variant="outlined"
                 density="compact"
                 hide-details
                 clearable
-                :disabled="channelsAnalyzing"
+                :disabled="channelsAnalyzing || actionLoading"
               />
               <v-btn
                 color="indigo"
@@ -596,9 +612,9 @@
                 size="small"
                 prepend-icon="mdi-text-box-search-outline"
                 :loading="channelsAnalyzing"
-                :disabled="!channelFile"
+                :disabled="!channelFile || actionLoading"
                 @click="analyzeChannels"
-                >分析现有渠道</v-btn
+                >分析补充资料</v-btn
               >
             </div>
           </div>
@@ -606,7 +622,7 @@
             <v-btn
               color="primary"
               :loading="actionLoading"
-              :disabled="readOnly || currentStep !== 1"
+              :disabled="readOnly || currentStep !== 1 || channelsAnalyzing"
               @click="confirmProfile"
             >
               通过产品档案，进入文献来源
@@ -623,7 +639,7 @@
             <div>
               <h3>企业商品文献来源</h3>
               <p>
-                每个卖点必须能从企业文献或权威资料中找到支撑；无证据卖点进入不可用卖点库，不进入内容生成。
+                从产品档案和匹配文献中提取成分、功效、人群及批号四类卖点，保留原文和出处。
               </p>
             </div>
             <v-chip
@@ -650,7 +666,7 @@
                   variant="outlined"
                   hide-details
                   class="doc-kind-select"
-                  :disabled="readOnly || currentStep !== 3 || literatureSourcesLocked"
+                  :disabled="literatureSourcesLocked"
                 />
                 <v-file-input
                   v-model="literatureFiles"
@@ -664,23 +680,18 @@
                   hide-details
                   prepend-icon="mdi-file-upload-outline"
                   accept=".txt,.md,.markdown,.rst,.adoc,.pdf,.docx,.epub,.xls,.xlsx,.pptx"
-                  :disabled="readOnly || currentStep !== 3 || literatureSourcesLocked"
+                  :disabled="literatureSourcesLocked"
                 />
                 <v-btn
                   variant="tonal"
                   :loading="literatureUploading"
-                  :disabled="
-                    readOnly ||
-                    currentStep !== 3 ||
-                    literatureSourcesLocked ||
-                    !literatureFiles.length
-                  "
+                  :disabled="literatureSourcesLocked || !literatureFiles.length"
                   @click="uploadLiterature"
-                  >上传文献</v-btn
+                  >{{ literatureDocuments.length || literatureMatched ? "追加上传" : "上传文献" }}</v-btn
                 >
               </div>
               <p class="text-caption text-medium-emphasis mt-1 mb-0">
-                支持的格式:  pdf, docx, md , pptx；最大文件大小: 128MB
+                支持 PDF、DOCX、Markdown、PPTX、TXT、EPUB 和 Excel，单份最大 128 MB
               </p>
               <div
                 v-if="literatureDocuments.length"
@@ -707,33 +718,38 @@
                     size="x-small"
                     variant="text"
                     color="error"
-                    :disabled="readOnly || currentStep !== 3 || literatureSourcesLocked"
+                    :disabled="literatureSourcesLocked || literatureMatched"
                     @click="removeLiterature(doc.doc_id)"
                   />
                 </article>
               </div>
               <p v-else class="literature-hint">
-                可不上传企业文献，直接开始匹配：将使用说明书原文（及可用知识库）验证；成分、批号类卖点可能被评为弱证据。
+                未上传企业文献也可开始匹配。
               </p>
             </section>
             <section class="literature-kb">
-              <h4>
-                本地知识库(知识库需开通对应服务后使用，支持本地/企业专属云部署且数据不上传，保障数据安全)
-              </h4>
+              <h4>本地知识库（可选）</h4>
               <v-select
                 v-model="selectedKbIds"
                 :items="kbOptions"
                 label="选择知识库（可多选）"
                 multiple
                 chips
+                clearable
+                closable-chips
                 density="compact"
                 variant="outlined"
                 hide-details
                 :loading="kbLoading"
-                :disabled="readOnly || currentStep !== 3 || literatureSourcesLocked"
+                :disabled="literatureSourcesLocked"
               />
+              <p v-if="selectedKbIds.length > 8" class="text-caption text-error">最多选择 8 个知识库，请移除多选项。</p>
+              <p v-else class="literature-hint">留空跳过知识库检索，最多选择 8 个。</p>
             </section>
           </div>
+          <p class="literature-hint">
+            标准档可在线检索 PubMed。知网（CNKI）、万方、药典、国家标准资料可上传或从知识库匹配。
+          </p>
           <div class="step-actions">
             <v-select
               v-model="literatureTier"
@@ -743,28 +759,49 @@
               variant="outlined"
               hide-details
               class="tier-select"
-              :disabled="readOnly || currentStep !== 3 || literatureMatching"
+              :disabled="literatureSourcesLocked"
             />
             <v-btn
               color="primary"
               variant="tonal"
               prepend-icon="mdi-book-search-outline"
               :loading="literatureMatching"
-              :disabled="
-                readOnly ||
-                currentStep !== 3 ||
-                !literatureClaims.length
-              "
+              :disabled="literatureSourcesLocked || selectedKbIds.length > 8"
               @click="runLiteratureMatch"
             >
-              {{ literatureMatched ? "重新执行文献匹配" : "开始文献匹配" }}
+              {{ literatureMatched || literature.sources_changed ? "重新执行文献匹配" : "开始文献匹配" }}
             </v-btn>
             <span
-              v-if="!readOnly && currentStep === 3 && literatureSourcesLocked"
-              class="text-caption text-medium-emphasis"
-              >已开始文献匹配，企业文献与本地知识库来源已锁定</span
+              v-if="!literatureSourcesLocked"
+              class="text-caption"
+              :class="literature.sources_changed || literatureKbChanged ? 'text-warning' : 'text-medium-emphasis'"
             >
+              <template v-if="literature.sources_changed">已保留原文献，请重新匹配全部资料。</template>
+              <template v-else-if="literatureKbChanged">知识库选择已更改，请重新匹配后再确认。</template>
+              <template v-else-if="literatureMatched">签字前可追加文献或更改知识库，变更后需重新匹配。</template>
+            </span>
           </div>
+          <v-alert
+            v-if="literature.extraction_notice"
+            type="info"
+            variant="tonal"
+            density="compact"
+            class="status-alert"
+          >
+            {{ literature.extraction_notice }}
+            <template v-if="literature.source_summary">
+              已分析 {{ literature.source_summary.source_count }} 个资料片段，
+              含 {{ literature.source_summary.uploaded_documents }} 份上传文献及
+              {{ literature.source_summary.knowledge_base_chunks }} 个知识库片段。
+            </template>
+          </v-alert>
+          <v-alert
+            v-if="literature.kb_warning"
+            type="warning"
+            variant="tonal"
+            density="compact"
+            class="status-alert"
+          >{{ literature.kb_warning }}</v-alert>
           <v-alert
             v-if="literature.ai_notice"
             type="info"
@@ -799,68 +836,81 @@
               · {{ formatDateTime(literature.reused_from.signed_at) }}</template
             >），请逐条复核后重新签字确认。
           </v-alert>
-          <div v-if="literature.knowledge_graph?.length" class="unusable-box">
-            <h4>成分—靶点—适应症三元组（仅提示，不改变证据等级）</h4>
-            <div
-              v-for="(triple, index) in literature.knowledge_graph"
-              :key="`${triple.claim_no}-${index}`"
-              class="unusable-item"
-            >
-              <v-icon icon="mdi-graph-outline" size="18" color="primary" />
-              <span
-                >{{ triple.claim_no }} · {{ triple.ingredient }} →
-                {{ triple.target }} → {{ triple.indication }}</span
-              >
-              <small
-                >依据引用 {{ triple.basis_citation_ids?.length || 0 }} 条</small
-              >
+          <section class="evidence-guide" aria-label="证据分级">
+            <h4>证据分级</h4>
+            <div class="evidence-rules">
+              <div>
+                <b>🟢 强证据</b>
+                2 条及以上独立证据支持，或公开文献与内部资料对同一功效或人群完成交叉核验。
+              </div>
+              <div>
+                <b>🟡 弱证据</b>
+                仅 1 条有效证据且未能交叉核验，使用时须弱化表述。
+              </div>
             </div>
-          </div>
-
-          <v-alert
-            v-if="literatureClaims.length && literatureClaims.length < 10"
-            type="info"
-            variant="tonal"
-            density="compact"
-            class="status-alert"
-          >
-            当前抽取 {{ literatureClaims.length }} 条卖点，建议 10-20
-            条；可回到第 2 步补充产品档案后重新抽取。
-          </v-alert>
-          <div v-if="literatureClaims.length" class="claim-groups">
-            <h4>卖点清单抽取（{{ literatureClaims.length }} 条）</h4>
+            <small>同一文献的多页、切片或重复上传只计 1 条。内容中的功效与适用人群还须同时有说明书和文献支持，由医学部复核。</small>
+          </section>
+          <div v-if="literatureClaims.length && !literatureMatched" class="claim-groups">
+            <h4>{{ project.product_name }} · 待匹配卖点（{{ literatureClaims.length }} 条）</h4>
             <section
               v-for="group in literatureClaimGroups"
-              :key="`claim-group-${group.type}`"
+              :key="group.type"
               class="claim-group"
             >
-              <h5>
-                {{ group.icon }} {{ group.label }}（{{ group.items.length }}）
-              </h5>
+              <h5>{{ claimTypeIcon(group.type) }} {{ group.label }}（{{ group.items.length }}）</h5>
               <ul>
-                <li v-for="item in group.items" :key="`group-${item.claim_id}`">
+                <li v-for="item in group.items" :key="item.claim_id">
                   <b>{{ item.claim_no }}</b> {{ literatureClaimDisplayText(item) }}
-                  <v-chip
-                    v-if="literatureMatched"
-                    :color="evidenceColor(effectiveLevel(item))"
-                    size="x-small"
-                    variant="tonal"
-                    >{{ evidenceLabel(effectiveLevel(item)) }}</v-chip
-                  >
                 </li>
               </ul>
             </section>
           </div>
-
-          <div
-            v-if="literatureMatched && literatureClaims.length"
-            class="literature-summary"
-          >
-            <h4>文献匹配与三色标签</h4>
-            <small v-if="completionMeta(literature.matched_at, 'run_literature_match')">
-              {{ completionMeta(literature.matched_at, "run_literature_match") }}
-            </small>
-            <table class="literature-summary-table">
+          <div v-if="literatureMatched && literatureClaims.length" class="literature-summary">
+            <div class="literature-results-head">
+              <h4>卖点清单与文献证据（{{ visibleLiteratureClaims.length }} 条）</h4>
+              <nav
+                v-if="literatureClaimGroups.length"
+                id="literature-categories"
+                aria-label="按卖点类型跳转"
+                class="d-flex flex-wrap align-center ga-2"
+                tabindex="-1"
+              >
+                <v-btn
+                  v-for="group in literatureClaimGroups"
+                  :key="group.type"
+                  size="small" variant="tonal" color="primary"
+                  :aria-controls="'literature-group-' + group.type"
+                  data-view-allowed
+                  @click="openLiteratureGroup(group.type)"
+                >
+                  {{ claimTypeIcon(group.type) }} {{ group.label.split("（")[0] }}（{{ group.items.length }}）
+                </v-btn>
+                <v-btn
+                  v-if="literatureClaimGroups.length > 1"
+                  size="small" variant="text" color="primary"
+                  :prepend-icon="allLiteratureGroupsCollapsed ? 'mdi-unfold-more-horizontal' : 'mdi-unfold-less-horizontal'"
+                  data-view-allowed
+                  @click="toggleAllLiteratureGroups"
+                >{{ allLiteratureGroupsCollapsed ? "全部展开" : "全部折叠" }}</v-btn>
+              </nav>
+              <div class="d-flex flex-wrap align-center ga-2">
+                <v-btn
+                  size="small" variant="tonal" prepend-icon="mdi-content-copy"
+                  :disabled="literatureKbChanged || literatureUploading || !visibleLiteratureClaims.some((item) => item.accepted && literatureCitations(item).length && effectiveLevel(item) !== 'none')"
+                  @click="copyLiteratureClaims()"
+                >复制卖点清单（含文献脚注）</v-btn>
+                <v-btn
+                  v-if="!readOnly && currentStep === 3"
+                  size="small" color="primary" variant="text"
+                  :disabled="!acceptableClaims.length"
+                  @click="toggleAllClaimsAccepted"
+                >{{ allClaimsAccepted ? "取消全选" : "全选可用卖点" }}</v-btn>
+                <small v-if="completionMeta(literature.matched_at, 'run_literature_match')">
+                  {{ completionMeta(literature.matched_at, "run_literature_match") }}
+                </small>
+              </div>
+            </div>
+            <table v-if="visibleLiteratureClaims.length" class="literature-summary-table">
               <thead>
                 <tr>
                   <th class="col-no">编号</th>
@@ -870,14 +920,69 @@
                   <th class="col-note">判定说明</th>
                 </tr>
               </thead>
-              <tbody>
+              <tbody v-for="category in literatureClaimGroups" :key="category.type"
+                :id="'literature-rows-' + category.type"
+              >
+                <tr>
+                  <th
+                    :id="'literature-group-' + category.type"
+                    scope="rowgroup"
+                    colspan="5"
+                    tabindex="-1"
+                  >
+                    <div class="d-flex align-center flex-wrap ga-2">
+                      <button
+                        type="button"
+                        class="literature-group-toggle"
+                        :aria-controls="'literature-rows-' + category.type"
+                        :aria-expanded="!collapsedLiteratureGroups.has(category.type)"
+                        data-view-allowed
+                        @click="toggleLiteratureGroup(category.type)"
+                      >
+                        <v-icon
+                          :icon="collapsedLiteratureGroups.has(category.type) ? 'mdi-chevron-right' : 'mdi-chevron-down'"
+                          size="19" aria-hidden="true"
+                        />
+                        {{ claimTypeIcon(category.type) }} {{ category.label }}（{{ category.items.length }} 条）
+                        <span>{{ collapsedLiteratureGroups.has(category.type) ? "展开" : "折叠" }}</span>
+                      </button>
+                      <v-btn
+                        size="x-small" variant="text" color="primary"
+                        prepend-icon="mdi-arrow-up"
+                        data-view-allowed
+                        @click="focusLiteratureSection('literature-categories')"
+                      >返回分类</v-btn>
+                    </div>
+                  </th>
+                </tr>
                 <tr
-                  v-for="claim in visibleLiteratureClaims"
+                  v-for="claim in category.items"
+                  v-show="!collapsedLiteratureGroups.has(category.type)"
                   :key="`summary-${claim.claim_id}`"
                   :class="`level-row-${effectiveLevel(claim)}`"
                 >
-                  <td class="nowrap claim-no-cell">{{ claim.claim_no }}</td>
-                  <td class="claim-text-cell">{{ literatureClaimDisplayText(claim) }}</td>
+                  <td class="nowrap claim-no-cell">
+                    {{ claim.claim_no }}
+                    <input
+                      v-if="currentStep === 3 && !readOnly"
+                      v-model="claim.accepted"
+                      type="checkbox"
+                      :aria-label="claim.claim_no + ' 确认可用'"
+                      :disabled="claim.restrictive_audience || effectiveLevel(claim) === 'none' || !claimHasEvidence(claim)"
+                    />
+                  </td>
+                  <td class="claim-text-cell">
+                    <small>
+                      {{ claim.restrictive_audience ? "⚠️ 限制性提示（不作为适用人群）" : `${claimTypeIcon(claim.claim_type)} ${claim.claim_type_label}` }}
+                    </small>
+                    <div>{{ literatureClaimDisplayText(claim) }}</div>
+                    <v-btn
+                      v-if="claim.accepted && literatureCitations(claim).length && effectiveLevel(claim) !== 'none'"
+                      size="x-small" variant="text" prepend-icon="mdi-content-copy"
+                      :disabled="literatureKbChanged || literatureUploading"
+                      @click="copyLiteratureClaims(claim)"
+                    >复制（含脚注）</v-btn>
+                  </td>
                   <td class="summary-source-cell">
                     <div
                       v-for="group in claimSourceSummary(claim)"
@@ -894,7 +999,7 @@
                       <div class="summary-source-title">
                         {{ group.title }}
                         <span v-if="group.labels.length" class="summary-source-count"
-                          >命中 {{ group.labels.length }}</span
+                          >命中 {{ group.count }} 篇</span
                         >
                         <span
                           v-else-if="group.related.length"
@@ -915,367 +1020,71 @@
                         </li>
                       </ul>
                     </div>
+                    <details v-if="literatureCitations(claim).length" class="evidence-excerpts">
+                      <summary>核验原文与编号</summary>
+                      <div v-for="item in literatureCitations(claim)" :key="item.citation_id">
+                        <b>{{ citationLabel(item) }}</b>
+                        <small v-if="item.context_only">上下文，不计入分级</small>
+                        <small v-else-if="item.source_kind_label">{{ item.source_kind_label }}</small>
+                        <a v-if="safeCitationUrl(item.url)" :href="item.url"
+                           target="_blank" rel="noopener noreferrer">{{ item.reference_id || "查看来源" }}</a>
+                        <span v-else-if="item.reference_id">{{ item.reference_id }}</span>
+                        <p>{{ item.excerpt }}</p>
+                      </div>
+                    </details>
                   </td>
-                  <td class="nowrap">
+                  <td>
                     <v-chip
                       :color="evidenceColor(effectiveLevel(claim))"
-                      size="small"
-                      variant="tonal"
-                      >{{ evidenceLabel(effectiveLevel(claim)) }}</v-chip
-                    >
+                      size="small" variant="tonal"
+                    >{{ evidenceLabel(effectiveLevel(claim)) }}</v-chip>
+                    <small v-if="claim.cross_verified" class="d-block">公开文献与内部资料已核对</small>
+                    <small v-if="claim.evidence_summary" class="d-block">
+                      独立证据 {{ claim.evidence_summary.documents }} 条
+                    </small>
+                    <details v-if="!readOnly && currentStep === 3" class="evidence-excerpts">
+                      <summary>调整等级</summary>
+                      <select
+                        :aria-label="claim.claim_no + ' 复核等级'"
+                        :value="effectiveLevel(claim)"
+                        @change="setClaimLevel(claim, $event)"
+                      >
+                        <option v-if="claim.evidence_level === 'strong'" value="strong">强证据</option>
+                        <option value="weak">弱证据</option>
+                        <option value="none">无证据</option>
+                      </select>
+                      <textarea
+                        v-if="effectiveLevel(claim) !== claim.evidence_level"
+                        v-model="literatureLevelDrafts[claim.claim_id].reason"
+                        :aria-label="claim.claim_no + ' 调级理由'"
+                        placeholder="调级理由（必填）"
+                        maxlength="200"
+                        rows="3"
+                      ></textarea>
+                    </details>
                   </td>
                   <td class="claim-note-cell">
-                    <div>{{ claim.verdict_note || "-" }}</div>
-                    <div v-if="claim.disposal" class="claim-disposal">
-                      {{ claim.disposal }}
-                    </div>
+                    <div v-if="effectiveLevel(claim) === 'none'">禁止使用，签字后归入红线库。</div>
+                    <div v-else-if="effectiveLevel(claim) !== claim.evidence_level">人工下调，仅限弱化表述。</div>
+                    <div v-else>{{ claim.verdict_note }}</div>
+                    <details v-if="claim.triple_card || claim.ai_analysis || claim.prior_review" class="evidence-excerpts">
+                      <summary>复核依据与表述边界</summary>
+                      <p v-if="claim.prior_review">历史复核 {{ claim.prior_review?.accepted ? '可用' : '不可用' }}</p>
+                      <p v-if="claim.ai_analysis?.suggested_level === claim.evidence_level && claim.ai_analysis?.reason">
+                        {{ claim.ai_analysis?.reason }}
+                      </p>
+                      <p>{{ claim.expression_rule }}</p>
+                      <template v-if="claim.triple_card">
+                        <p>可用场景 {{ claim.triple_card.usable_scenes?.join("、") }}</p>
+                        <p>合规示范 {{ claim.triple_card.compliant_copy }}</p>
+                        <p class="violation-copy">违规警示 {{ claim.triple_card.violation_copy }}</p>
+                        <p>{{ claim.triple_card.disclaimer }}</p>
+                      </template>
+                    </details>
                   </td>
                 </tr>
               </tbody>
             </table>
-          </div>
-
-          <template v-if="false">
-          <div v-if="literatureClaims.length" class="claim-list-head">
-            <h4 class="claim-list-title">逐条复核与确认</h4>
-            <v-btn
-              v-if="!readOnly && currentStep === 3"
-              size="small"
-              variant="tonal"
-              color="primary"
-              prepend-icon="mdi-checkbox-multiple-marked-outline"
-              :disabled="!acceptableClaims.length"
-              @click="toggleAllClaimsAccepted"
-            >
-              {{ allClaimsAccepted ? "取消全选（逐条单选）" : "一键全选" }}
-            </v-btn>
-          </div>
-          <div v-if="visibleLiteratureClaims.length" class="claim-list">
-            <article
-              v-for="claim in visibleLiteratureClaims"
-              :key="claim.claim_id"
-              class="claim-card"
-            >
-              <header>
-                <div>
-                  <strong
-                    >{{ claim.claim_no }} · {{ literatureClaimDisplayText(claim) }}</strong
-                  ><small
-                    >{{ claimTypeIcon(claim.claim_type) }}
-                    {{ claim.claim_type_label || claim.claim_type }} · Claim
-                    ID：{{ claim.claim_id }}</small
-                  >
-                </div>
-                <div class="claim-chips">
-                  <v-chip
-                    v-if="claim.prior_review"
-                    size="small"
-                    variant="outlined"
-                    color="info"
-                    :title="claim.prior_review.adjust_reason || ''"
-                    >历史复核：{{
-                      claim.prior_review.accepted ? "可用" : "不可用"
-                    }}</v-chip
-                  >
-                  <v-chip
-                    :color="evidenceColor(effectiveLevel(claim))"
-                    size="small"
-                    variant="tonal"
-                    >{{ evidenceLabel(effectiveLevel(claim)) }}</v-chip
-                  >
-                </div>
-              </header>
-              <div
-                v-if="claim.match_status === 'matched' && claim.verdict_note"
-                class="verdict-note"
-              >
-                <v-icon icon="mdi-gavel" size="16" />
-                <div>
-                  <p>
-                    判定说明：{{ claim.verdict_note
-                    }}<template v-if="claim.adjusted_by_human"
-                      >（人工已调级）</template
-                    >
-                  </p>
-                  <small v-if="claim.expression_rule"
-                    >表述边界：{{ claim.expression_rule }}</small
-                  >
-                  <small v-if="claim.disposal" class="disposal-text"
-                    >处置：{{ claim.disposal }}</small
-                  >
-                </div>
-              </div>
-              <div v-if="claim.citations?.length" class="citation-list">
-                <section
-                  v-for="group in claimCitationGroups(claim)"
-                  :key="group.key"
-                  class="citation-group"
-                >
-                  <h6>
-                    <v-icon :icon="citationIcon(group.key)" size="16" />
-                    {{ group.title }}（{{ group.items.length }}）
-                  </h6>
-                  <p v-if="!group.items.length" class="citation-miss">
-                    {{ group.missText }}
-                  </p>
-                <div
-                  v-for="citation in group.items"
-                  :key="citation.citation_id"
-                  class="claim-evidence"
-                >
-                  <v-icon
-                    :icon="citationIcon(citation.source_channel)"
-                    size="18"
-                  />
-                  <div>
-                    <p>{{ citation.excerpt }}</p>
-                    <small
-                      >{{ citation.source_label }} ·
-                      {{ citation.source_kind_label || citation.source_kind
-                      }}<template v-if="citation.page_no">
-                        · 第 {{ citation.page_no }} 页</template
-                      >
-                      · 覆盖度 {{ Math.round(citation.score * 100) }}%<template
-                        v-if="citation.url"
-                      >
-                        ·
-                        <a
-                          :href="citation.url"
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          >核验链接</a
-                        ></template
-                      ></small
-                    >
-                  </div>
-                </div>
-                </section>
-              </div>
-              <v-alert
-                v-else-if="claim.match_status === 'matched' && claimFromLeaflet(claim)"
-                type="warning"
-                variant="tonal"
-                density="compact"
-                class="status-alert"
-              >
-                说明书有载明，无外部文献佐证，可用但需弱化表述。
-              </v-alert>
-              <v-alert
-                v-else-if="claim.match_status === 'matched'"
-                type="error"
-                variant="tonal"
-                density="compact"
-                class="status-alert"
-              >
-                未找到任何文献支撑，禁止使用（即使“业内都这么说”）。
-              </v-alert>
-              <p v-else class="literature-hint">尚未执行文献匹配。</p>
-              <div
-                v-if="claim.ai_analysis"
-                class="ai-analysis"
-                :class="{ adjusted: claim.ai_adjusted }"
-              >
-                <v-icon icon="mdi-robot-outline" size="18" />
-                <div>
-                  <p>
-                    模型建议：{{
-                      evidenceLabel(claim.ai_analysis.suggested_level || "none")
-                    }}
-                    <template v-if="claim.ai_adjusted">（已采纳下调）</template>
-                    <template
-                      v-else-if="
-                        claim.ai_analysis.suggested_level !==
-                        claim.evidence_level
-                      "
-                      >（上调建议未采纳，以确定性规则为准）</template
-                    >
-                  </p>
-                  <small>{{ claim.ai_analysis.reason || "无判定依据" }}</small>
-                  <small
-                    v-if="claim.ai_analysis.verdict_note"
-                    class="ai-note-line"
-                    >判定说明（模型建议）：{{
-                      claim.ai_analysis.verdict_note
-                    }}</small
-                  >
-                  <small
-                    v-if="claim.ai_analysis.expression_rule"
-                    class="ai-note-line"
-                    >表述边界（模型建议）：{{
-                      claim.ai_analysis.expression_rule
-                    }}</small
-                  >
-                  <small
-                    v-if="claim.ai_analysis.disposal"
-                    class="ai-note-line disposal-text"
-                    >处置建议（模型建议）：{{
-                      claim.ai_analysis.disposal
-                    }}</small
-                  >
-                </div>
-              </div>
-              <v-expansion-panels
-                v-if="claim.triple_card"
-                class="triple-card-panels"
-                variant="accordion"
-              >
-                <v-expansion-panel>
-                  <v-expansion-panel-title
-                    >卖点—场景—话术三联卡</v-expansion-panel-title
-                  >
-                  <v-expansion-panel-text>
-                    <dl class="triple-card-grid">
-                      <dt>卖点编号</dt>
-                      <dd>{{ claim.claim_no }}</dd>
-                      <dt>卖点原文</dt>
-                      <dd>{{ claim.text }}</dd>
-                      <dt>证据等级</dt>
-                      <dd>{{ evidenceLabel(effectiveLevel(claim)) }}</dd>
-                      <dt>判定说明</dt>
-                      <dd>
-                        {{
-                          claim.triple_card.verdict_note ||
-                          claim.verdict_note ||
-                          "待文献匹配"
-                        }}
-                      </dd>
-                      <dt>表述边界</dt>
-                      <dd>
-                        {{
-                          claim.triple_card.expression_rule ||
-                          claim.expression_rule ||
-                          "-"
-                        }}
-                      </dd>
-                      <template
-                        v-if="claim.triple_card.disposal || claim.disposal"
-                      >
-                        <dt>处置</dt>
-                        <dd class="violation-copy">
-                          {{ claim.triple_card.disposal || claim.disposal }}
-                        </dd>
-                      </template>
-                      <dt>文献来源</dt>
-                      <dd>
-                        <div
-                          v-if="tripleCardSources(claim).length"
-                          class="triple-source-list"
-                        >
-                          <div
-                            v-for="source in tripleCardSources(claim)"
-                            :key="source.key"
-                            :class="[
-                              'triple-source-row',
-                              `channel-${source.key}`,
-                            ]"
-                          >
-                            <span class="triple-source-title">{{
-                              source.title
-                            }}</span>
-                            <span class="triple-source-labels">{{
-                              source.labels.join(" + ")
-                            }}</span>
-                          </div>
-                        </div>
-                        <template v-else>无文献来源</template>
-                      </dd>
-                      <dt>可用场景</dt>
-                      <dd>{{ claim.triple_card.usable_scenes.join("、") }}</dd>
-                      <dt>禁用场景</dt>
-                      <dd>{{ claim.triple_card.blocked_scenes.join("、") }}</dd>
-                      <dt>合规话术示范</dt>
-                      <dd>
-                        {{ claim.triple_card.compliant_copy }} ✅
-                        <v-chip
-                          v-if="claim.triple_card.copy_source === 'ai'"
-                          size="x-small"
-                          color="primary"
-                          variant="tonal"
-                          >模型生成</v-chip
-                        >
-                      </dd>
-                      <dt>违规话术警示</dt>
-                      <dd class="violation-copy">
-                        {{ claim.triple_card.violation_copy }} ❌
-                      </dd>
-                      <dt>需加注说明</dt>
-                      <dd>{{ claim.triple_card.disclaimer }}</dd>
-                    </dl>
-                  </v-expansion-panel-text>
-                </v-expansion-panel>
-              </v-expansion-panels>
-              <div
-                v-if="literatureMatched && claim.match_status === 'matched'"
-                class="upload-row"
-              >
-                <v-select
-                  :model-value="effectiveLevel(claim)"
-                  :items="evidenceLevelOptions"
-                  label="人工复核证据等级"
-                  density="compact"
-                  variant="outlined"
-                  hide-details
-                  class="doc-kind-select"
-                  :disabled="readOnly || currentStep !== 3"
-                  @update:model-value="(value) => setClaimLevel(claim, value)"
-                />
-                <v-text-field
-                  v-if="effectiveLevel(claim) !== claim.evidence_level"
-                  :model-value="
-                    literatureLevelDrafts[claim.claim_id]?.reason || ''
-                  "
-                  label="调级理由（必填，将写入审计）"
-                  density="compact"
-                  variant="outlined"
-                  hide-details
-                  :error="
-                    !literatureLevelDrafts[claim.claim_id]?.reason?.trim()
-                  "
-                  :disabled="readOnly || currentStep !== 3"
-                  @update:model-value="
-                    (value) => (levelDraft(claim).reason = value)
-                  "
-                />
-              </div>
-              <v-checkbox
-                v-model="claim.accepted"
-                :disabled="
-                  readOnly ||
-                  currentStep !== 3 ||
-                  effectiveLevel(claim) === 'none' ||
-                  !claimHasEvidence(claim)
-                "
-                color="primary"
-                label="已核对文献证据，确认该卖点可用于内容生成"
-                hide-details
-              />
-            </article>
-          </div>
-          <div v-else class="empty-state">
-            {{
-              literatureClaims.length
-                ? "当前卖点均无证据，已全部进入下方不可用卖点库。"
-                : "尚无卖点候选；请先完成产品档案确认。"
-            }}
-          </div>
-          </template>
-
-          <div v-if="unusableClaims.length" class="unusable-box">
-            <h4>不可用卖点库（企业红线清单）</h4>
-            <div
-              v-for="item in unusableClaims"
-              :key="item.claim_id"
-              class="unusable-item"
-            >
-              <v-icon icon="mdi-cancel" size="18" color="error" />
-              <span>{{ item.claim_no }} · {{ item.text }}</span>
-              <small
-                >{{ item.reason
-                }}<template v-if="item.disposal">
-                  · {{ item.disposal }}</template
-                ></small
-              >
-            </div>
           </div>
 
           <div v-if="literatureSignoff" class="literature-signoff-done">
@@ -1364,7 +1173,7 @@
               variant="text"
               prepend-icon="mdi-table-arrow-down"
               :loading="exporting"
-              :disabled="!literatureMatched"
+              :disabled="!literatureMatched || literatureKbChanged || literatureUploading"
               @click="exportLiteratureTripleTable"
               >导出三联表 CSV</v-btn
             >
@@ -1380,7 +1189,7 @@
 
           <v-dialog v-model="literatureRedlineDialog" max-width="860">
             <v-card>
-              <v-card-title>不可用卖点库 · 企业红线清单</v-card-title>
+              <v-card-title>企业红线清单</v-card-title>
               <v-card-text>
                 <v-progress-linear
                   v-if="literatureRedlineLoading"
@@ -1432,350 +1241,6 @@
           </v-dialog>
         </div>
 
-        <div v-else-if="activeStep === 5" id="scene-step" class="step-panel">
-          <div class="step-intro">
-            <div>
-              <h3>场景翻译引擎 · 场景候选确认</h3>
-              <p>
-                仅由已验证（🟢/🟡）卖点翻译生成；勾选 1—5
-                个重点场景，可标注强打/弱打/删除并填写批注。
-              </p>
-            </div>
-            <v-chip
-              :color="project.product_type === 'RX' ? 'error' : 'primary'"
-              variant="tonal"
-            >
-              {{
-                project.product_type === "RX"
-                  ? "RX 专用路径"
-                  : `${selectedSceneCount} 个已选场景`
-              }}
-            </v-chip>
-          </div>
-          <v-alert
-            v-if="project.product_type === 'RX'"
-            type="warning"
-            variant="tonal"
-            class="status-alert"
-          >
-            处方药不会进入普通大众平台营销路径，仅允许企业批准的患者服务或专业医学教育场景。
-          </v-alert>
-
-          <section v-if="scenes.length" class="scene-flow">
-            <h4>
-              {{ dimensionDrugName || "当前药品" }}：从「{{
-                dimensionFlowHeadline
-              }}」到多种客群
-            </h4>
-            <div class="scene-flow-body">
-              <div class="scene-flow-input">
-                <strong>输入 · 说明书原文</strong>
-                <p>{{ dimensionSourceText || "未识别到主治功能原文" }}</p>
-                <strong>AI 先拆出四个维度</strong>
-                <dl>
-                  <div
-                    v-for="row in dimensionFlowRows"
-                    :key="row.code"
-                    class="flow-dim-card"
-                  >
-                    <dt>{{ row.label }}</dt>
-                    <dd>{{ row.text || "待生成" }}</dd>
-                  </div>
-                </dl>
-              </div>
-              <div class="scene-flow-arrow">
-                <span>AI 翻译</span>
-                <v-icon icon="mdi-arrow-right-bold-outline" />
-              </div>
-              <div class="scene-persona-row">
-                <article
-                  v-for="scene in activeScenes.slice(0, 6)"
-                  :key="scene.scene_id"
-                  class="scene-persona"
-                >
-                  <strong>{{
-                    scene.target_audience ||
-                    audienceText(scene.audience) ||
-                    scene.name
-                  }}</strong>
-                  <p>
-                    {{
-                      scene.inner_monologue || scene.core_pain || "独白未生成"
-                    }}
-                  </p>
-                  <small v-if="scene.search_keywords?.length">
-                    TA 搜的是：{{ scene.search_keywords[0] }}
-                  </small>
-                  <em v-if="scene.content_hook"
-                    >【{{ scene.content_hook }}】</em
-                  >
-                </article>
-              </div>
-            </div>
-
-            <div class="scene-matrix">
-              <div class="scene-matrix-head">
-                <strong>场景优先级矩阵</strong>
-                <small>
-                  估算值，待人工确认：市场规模依据搜索词数量；内容可做度依据已验证卖点证据覆盖率。
-                </small>
-              </div>
-              <v-table density="compact">
-                <thead>
-                  <tr>
-                    <th>场景</th>
-                    <th>市场规模</th>
-                    <th>内容可做度</th>
-                    <th>推荐优先级</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  <tr v-for="row in scenePriorityMatrix" :key="row.scene_id">
-                    <td>{{ row.scene_no }} {{ row.name }}</td>
-                    <td>
-                      {{ starText(row.market) }} {{ levelText(row.market) }}
-                    </td>
-                    <td>
-                      {{ starText(row.doability) }}
-                      {{ levelText(row.doability) }}
-                    </td>
-                    <td>
-                      <v-chip
-                        size="x-small"
-                        variant="tonal"
-                        :color="
-                          row.priority === 'P0'
-                            ? 'error'
-                            : row.priority === 'P1'
-                            ? 'warning'
-                            : 'default'
-                        "
-                      >
-                        {{ row.priority }} {{ priorityTierText(row.priority) }}
-                      </v-chip>
-                    </td>
-                  </tr>
-                </tbody>
-              </v-table>
-            </div>
-          </section>
-
-          <div
-            v-if="scenes.length && !readOnly && currentStep === 5"
-            class="scene-toolbar"
-          >
-            <div>
-              <strong>已选 {{ selectedSceneCount }}/5 个重点场景</strong>
-              <small>已默认勾选推荐优先级最高的场景，可逐张调整，确认提交最多 6 个</small>
-            </div>
-            <v-chip
-              size="small"
-              :color="selectedSceneCount === MAX_SELECTED_SCENES ? 'warning' : 'primary'"
-              variant="tonal"
-            >
-              {{ selectedSceneCount === MAX_SELECTED_SCENES ? "已达上限" : `还可选 ${MAX_SELECTED_SCENES - selectedSceneCount} 个` }}
-            </v-chip>
-          </div>
-          <div v-if="scenes.length" class="scene-grid">
-            <article
-              v-for="scene in scenes"
-              :key="scene.scene_id"
-              :class="[
-                'scene-card',
-                { selected: scene.selected, deleted: scene.deleted },
-              ]"
-            >
-              <header>
-                <v-checkbox
-                  v-model="scene.selected"
-                  :disabled="
-                    readOnly ||
-                    currentStep !== 5 ||
-                    scene.deleted ||
-                    (!scene.selected && selectedSceneCount >= MAX_SELECTED_SCENES)
-                  "
-                  hide-details
-                  color="primary"
-                  @update:model-value="onSceneCheckboxChange"
-                />
-                <div>
-                  <strong>{{ scene.scene_no }} {{ scene.name }}</strong>
-                  <small>
-                    {{ scene.cluster_label }} · 证据覆盖
-                    {{ Math.round(scene.evidence_coverage * 100) }}%
-                  </small>
-                </div>
-                <v-chip
-                  v-if="sceneRecommendationPriority(scene.scene_id)"
-                  size="x-small"
-                  variant="tonal"
-                  :color="
-                    sceneRecommendationPriority(scene.scene_id) === 'P0'
-                      ? 'error'
-                      : sceneRecommendationPriority(scene.scene_id) === 'P1'
-                      ? 'warning'
-                      : 'default'
-                  "
-                >
-                  {{ sceneRecommendationPriority(scene.scene_id) }}
-                  {{ priorityTierText(sceneRecommendationPriority(scene.scene_id)) }}
-                </v-chip>
-                <v-btn
-                  v-if="!readOnly && currentStep === 5"
-                  size="x-small"
-                  :color="scene.deleted ? 'error' : 'default'"
-                  variant="text"
-                  @click="toggleSceneDeleted(scene)"
-                >
-                  {{ scene.deleted ? "恢复" : "删除" }}
-                </v-btn>
-              </header>
-              <dl>
-                <dt>目标人群</dt>
-                <dd>
-                  {{
-                    scene.target_audience ||
-                    audienceText(scene.audience) ||
-                    "未定义"
-                  }}
-                  <small
-                    v-if="
-                      scene.audience_scope &&
-                      scene.audience_scope.claim_nos.length
-                    "
-                    class="scope-note"
-                  >
-                    锚定人群卖点：{{
-                      scene.audience_scope.claim_nos.join("、")
-                    }}（{{ scene.audience_scope.texts.join("；") }}）
-                  </small>
-                </dd>
-                <dt>场景三要素</dt>
-                <dd>
-                  {{ scene.time_of_day || "待定" }} ·
-                  {{ scene.location || "待定" }} ·
-                  {{ scene.trigger_event || scene.trigger || "待定" }}
-                </dd>
-                <dt>核心痛点</dt>
-                <dd>{{ scene.core_pain || "未定义" }}</dd>
-                <dt>用户内心独白</dt>
-                <dd>
-                  <blockquote v-if="scene.inner_monologue" class="monologue">
-                    {{ scene.inner_monologue }}
-                  </blockquote>
-                  <span v-else>未生成</span>
-                </dd>
-                <dt>内容钩子</dt>
-                <dd>{{ scene.content_hook || "未生成" }}</dd>
-                <dt>推荐信任锚</dt>
-                <dd>
-                  {{ (scene.trust_anchors || []).join(" + ") || "待确认" }}
-                </dd>
-                <template v-if="scene.brand_product?.length">
-                  <dt>品牌名和产品名</dt>
-                  <dd>{{ scene.brand_product.join("、") }}</dd>
-                </template>
-                <template v-if="scene.existing_channels?.length">
-                  <dt>现有渠道</dt>
-                  <dd>{{ scene.existing_channels.join("、") }}</dd>
-                </template>
-                <dt>建议平台</dt>
-                <dd>
-                  {{ scene.recommended_platforms.join("、") || "待确认" }}
-                </dd>
-              </dl>
-              <div class="tag-row">
-                <v-chip
-                  v-for="keyword in scene.search_keywords || []"
-                  :key="keyword"
-                  size="x-small"
-                  color="primary"
-                  variant="tonal"
-                  >{{ keyword }}</v-chip
-                >
-              </div>
-              <small v-if="scene.keywords_notice" class="keywords-notice">
-                {{ scene.keywords_notice }}
-              </small>
-              <div class="linked-claims">
-                <span class="linked-label">关联已验证卖点：</span>
-                <v-chip
-                  v-for="linked in scene.linked_claims || []"
-                  :key="linked.claim_id"
-                  size="x-small"
-                  :color="
-                    linked.evidence_level === 'strong'
-                      ? 'success'
-                      : linked.evidence_level === 'weak'
-                      ? 'warning'
-                      : 'error'
-                  "
-                  variant="tonal"
-                >
-                  {{ linked.claim_no }}（{{ linked.text }}{{ linked.marker }}）
-                </v-chip>
-              </div>
-              <div v-if="scene.user_voices?.length" class="voice-anchor">
-                <span class="linked-label">用户原话锚点：</span>
-                <ul>
-                  <li v-for="voice in scene.user_voices" :key="voice.voice_id">
-                    「{{ voice.text }}」<small>— {{ voice.source }}</small>
-                  </li>
-                </ul>
-              </div>
-              <div class="tag-row">
-                <v-chip
-                  v-for="topic in scene.blocked_topics"
-                  :key="topic"
-                  size="x-small"
-                  color="error"
-                  variant="tonal"
-                  >禁用：{{ topic }}</v-chip
-                >
-              </div>
-              <div
-                v-if="!readOnly && currentStep === 5 && !scene.deleted"
-                class="scene-review"
-              >
-                <v-btn-toggle
-                  v-model="scene.priority"
-                  density="compact"
-                  color="primary"
-                  divided
-                >
-                  <v-btn value="strong" size="x-small">强打</v-btn>
-                  <v-btn value="weak" size="x-small">弱打</v-btn>
-                </v-btn-toggle>
-                <v-text-field
-                  v-model="scene.note"
-                  label="批注（可选）"
-                  density="compact"
-                  hide-details
-                  maxlength="200"
-                />
-              </div>
-            </article>
-          </div>
-          <div v-else class="empty-state">
-            后端尚未生成场景，不能进入下一步。
-          </div>
-          <div id="scene-step-actions" class="step-actions">
-            <v-btn
-              color="primary"
-              :loading="actionLoading"
-              :disabled="
-                readOnly ||
-                currentStep !== 5 ||
-                selectedSceneCount < 1 ||
-                selectedSceneCount > MAX_SELECTED_SCENES
-              "
-              @click="confirmScenes"
-            >
-              确认场景选定清单，进入合规过滤
-            </v-btn>
-          </div>
-        </div>
-
         <div
           v-else-if="activeStep === 4"
           id="competitor-step"
@@ -1785,8 +1250,7 @@
             <div>
               <h3>竞品内容扫描（基于真实数据）</h3>
               <p>
-                实时采集小红书 / 抖音 / 知乎 /
-                电商的竞品内容，由已配置的生成模型基于采集样本输出“内容缺口地图”。所有结论均引用真实样本，不编造数据。
+                按产品主治、成分和适用人群筛选抖音、小红书、淘宝/天猫和京东的相关内容。商品价格和评论均可查看采集快照。
               </p>
             </div>
             <v-chip color="primary" variant="tonal"
@@ -1812,10 +1276,75 @@
           >
             RX 产品仅做竞品研究参考，分析结果不会用于大众平台投放。
           </v-alert>
-          <section class="competitor-form">
+          <section id="competitor-scan-form" class="competitor-form">
+            <v-alert
+              v-if="competitorCaps && !competitorCaps.just_api_configured"
+              type="warning"
+              variant="tonal"
+              density="compact"
+              class="mb-3"
+            >
+              请在配置文件的模型配置中保存采集密钥，再重新检查。
+              <template #append>
+                <v-btn
+                  size="small"
+                  variant="text"
+                  :loading="competitorCapsRefreshing"
+                  @click="loadCompetitorCaps(true)"
+                >
+                  重新检查
+                </v-btn>
+              </template>
+            </v-alert>
+            <v-select
+              v-model="competitorPlatforms"
+              @update:model-value="competitorPlatformsEdited = true"
+              :items="competitorPlatformOptions"
+              item-title="title"
+              item-value="value"
+              label="采集平台"
+              multiple
+              chips
+              closable-chips
+              density="comfortable"
+              hide-details
+              class="mb-3"
+            />
+            <v-textarea
+              v-model="competitorKeywords"
+              label="产品、适应症与文献卖点关键词（最多 8 个）"
+              placeholder="每行一个关键词。留空时按品名、主治、成分和适用人群检索"
+              rows="2"
+              auto-grow
+              density="comfortable"
+              hide-details
+              class="mb-3"
+            />
+            <div class="competitor-count-fields">
+              <v-text-field
+                v-model.number="competitorSocialCount"
+                type="number"
+                label="社交平台每个平台采集数"
+                :min="1"
+                :max="500"
+                hint="默认 100 条，按互动热度排序"
+                persistent-hint
+                density="comfortable"
+              />
+              <v-text-field
+                v-model.number="competitorEcommerceCount"
+                type="number"
+                label="电商每个平台竞品数"
+                :min="1"
+                :max="10"
+                hint="每个平台最多 10 件，仅保留与产品相关的商品"
+                persistent-hint
+                density="comfortable"
+              />
+            </div>
             <v-checkbox
               v-model="competitorAutoRun"
-              label="进入竞品扫描后自动采集并分析"
+              label="首次进入自动采集，采集后自动分析"
               color="primary"
               density="compact"
               hide-details
@@ -1825,81 +1354,120 @@
                 color="primary"
                 variant="tonal"
                 :loading="competitorScanning"
-                :disabled="readOnly || currentStep !== 4 || competitorAnalyzing"
+                :disabled="readOnly || currentStep !== 4 || competitorAnalyzing || competitorAutoRunning"
                 @click="handleCompetitorScan"
               >
-                {{ competitor?.items?.length ? "补采" : "开始实时采集" }}
+                {{ competitor?.items?.length ? (competitorAutoRun ? "一键补采" : "补采") : "开始实时采集" }}
+              </v-btn>
+              <v-btn
+                v-if="!competitorAutoRun && competitor?.items?.length"
+                color="primary"
+                :loading="competitorAutoRunning"
+                :disabled="readOnly || currentStep !== 4 || competitorScanning || competitorAnalyzing"
+                @click="runCompetitorAutoFlow(true)"
+              >
+                一键补采并分析
               </v-btn>
               <v-btn
                 color="primary"
                 :loading="competitorAnalyzing"
-                :disabled="
-                  readOnly ||
-                  currentStep !== 4 ||
-                  competitorScanning ||
-                  !competitor?.items?.length
-                "
+                :disabled="readOnly || currentStep !== 4 || competitorScanning || !competitor?.items?.length"
                 @click="analyzeCompetitors"
               >
-                {{
-                  competitorAnalysis?.gap_map?.length
-                    ? "重新分析"
-                    : "分析内容缺口"
-                }}
+                {{ competitorAnalysis?.gap_map?.length ? "重新分析" : "分析内容缺口" }}
               </v-btn>
             </div>
           </section>
 
-          <div
-            v-if="competitor?.scans?.length || competitor?.items?.length"
-            class="competitor-group"
-          >
+          <div v-if="competitorScanning || competitorAnalyzing" class="competitor-meta my-3" role="status">
+            <v-progress-linear indeterminate color="primary" rounded class="mb-2" />
+            {{ competitorScanning
+              ? "正在并行采集所选平台，按互动量补充详情和评论。"
+              : "样本已保存，正在分析内容缺口。可先查看下方采集快照。" }}
+          </div>
+          <div v-if="competitor?.scans?.length || competitor?.items?.length" class="competitor-group">
             <span class="competitor-group-no">0</span>
             <span class="competitor-group-title">采集过程</span>
-            <span class="competitor-group-desc">采集记录与原始样本</span>
+            <span class="competitor-group-desc">点击「查看快照」可直接阅读已采集内容，无需登录外部平台。</span>
           </div>
-          <section
-            v-if="competitor?.scans?.length"
-            class="competitor-section sec-raw"
-          >
+          <section v-if="competitor?.scans?.length" class="competitor-section sec-raw">
             <h4>采集记录</h4>
             <ul class="competitor-list">
               <li v-for="scan in competitor.scans" :key="scan.scan_id">
-                {{ formatDateTime(scan.time) }} · {{ scan.mode_label }} ·
-                {{
-                  scan.platforms.map(competitorPlatformLabel).join("、") ||
-                  "公开链接"
-                }}
-                <template v-if="scan.per_keyword">
-                  · 每词 {{ scan.per_keyword }} 条</template
-                >
+                {{ formatDateTime(scan.time) }} · {{ displaySource(scan.mode_label) }} ·
+                {{ scan.platforms.map(competitorPlatformLabel).join("、") || "公开链接" }}
+                <template v-if="scan.mode === 'justone'">
+                  <template v-if="scan.platforms.some((p) => ['douyin', 'xiaohongshu'].includes(p))">
+                    · 社交每平台 {{ scan.social_count }} 条
+                  </template>
+                  <template v-if="scan.platforms.some((p) => ['taobao', 'jd', 'ecommerce'].includes(p))">
+                    · 电商每平台 {{ scan.ecommerce_count }} 件
+                  </template>
+                </template>
+                <template v-else-if="scan.per_keyword">· 每词 {{ scan.per_keyword }} 条</template>
                 · 获取 {{ scan.fetched }} 条 / 新增 {{ scan.added }} 条 ·
                 {{ scan.operator }}
-                <div v-if="scan.keyword_counts?.length" class="tag-row">
+                <template v-if="scan.duration_ms">· 采集耗时 {{ formatDuration(scan.duration_ms) }}</template>
+                <template v-if="scan.updated">· 更新 {{ scan.updated }} 件商品</template>
+                <template v-if="scan.one_click_supplement">· 一键补采</template>
+                <div v-if="scan.keyword_counts?.length && (scan.product_filtered || !competitor.excluded_ids?.length)" class="tag-row">
                   <v-chip
                     v-for="row in scan.keyword_counts"
                     :key="row.platform + row.keyword"
                     size="x-small"
                     variant="tonal"
                   >
-                    {{ competitorPlatformLabel(row.platform) }}「{{
-                      row.keyword
-                    }}」{{ row.count }} 条
+                    {{ competitorPlatformLabel(row.platform) }}「{{ row.keyword }}」{{ row.count }} 条
                   </v-chip>
                 </div>
               </li>
             </ul>
           </section>
 
-          <section
-            v-if="competitor?.items?.length"
-            class="competitor-section sec-raw"
-          >
+          <div v-if="competitor?.excluded_ids?.length" class="competitor-meta mb-3">
+            已按当前产品筛选，保留 {{ competitor.items.length }} 条相关样本，另有 {{ competitor.excluded_ids.length }} 条历史记录未参与分析。
+          </div>
+          <details v-if="competitorNotices.length" class="competitor-warnings mb-3">
+            <summary>上次采集有 {{ competitorNotices.length }} 项提示，点击查看</summary>
+            <ul class="competitor-list">
+              <li v-for="warning in competitorNotices" :key="warning">{{ warning }}</li>
+            </ul>
+            <v-btn
+              v-if="!readOnly && currentStep === 4 && competitorNotices.some((msg) => /京东|淘宝|天猫/.test(msg))"
+              size="small" variant="tonal" color="primary"
+              :disabled="competitorAutoRunning || competitorScanning || competitorAnalyzing"
+              @click="runCompetitorAutoFlow(true, true)"
+            >仅补采淘宝和京东</v-btn>
+          </details>
+
+          <section v-if="competitorSocialItems.length" class="competitor-section sec-raw">
             <h4>
-              采集样本<small class="sec-sub"
-                >{{ competitor.items.length }} 条</small
-              >
+              社交采集
+              <small class="sec-sub">{{ competitorSocialItems.length }} 条</small>
             </h4>
+            <div class="collection-filters">
+              <v-btn-toggle
+                v-model="competitorSocialPlatform"
+                mandatory
+                density="compact"
+                color="primary"
+                aria-label="社交平台"
+              >
+                <v-btn value="all">全部平台（{{ competitorSocialItems.length }}）</v-btn>
+                <v-btn value="douyin">抖音（{{ competitorSocialCounts.douyin }}）</v-btn>
+                <v-btn value="xiaohongshu">小红书（{{ competitorSocialCounts.xiaohongshu }}）</v-btn>
+              </v-btn-toggle>
+              <v-btn-toggle
+                v-model="competitorSocialKind"
+                mandatory
+                density="compact"
+                color="primary"
+                aria-label="社交内容类型"
+              >
+                <v-btn value="post">帖子 / 笔记（{{ competitorSocialPosts.length }}）</v-btn>
+                <v-btn value="comment">用户评论（{{ competitorSocialComments.length }}）</v-btn>
+              </v-btn-toggle>
+            </div>
             <v-table density="compact" class="competitor-table">
               <thead>
                 <tr>
@@ -1910,28 +1478,110 @@
                 </tr>
               </thead>
               <tbody>
-                <tr
-                  v-for="item in competitor.items.slice(0, 100)"
-                  :key="item.item_id"
-                >
-                  <td>{{ competitorPlatformLabel(item.platform) }}</td>
-                  <td class="competitor-text">{{ item.title || item.text }}</td>
+                <tr v-for="item in competitorSocialPageItems" :key="item.item_id">
+                  <td>
+                    {{ competitorPlatformLabel(item.platform) }}
+                    <small class="d-block text-medium-emphasis">{{ item.item_id }}</small>
+                  </td>
+                  <td class="competitor-text" :title="item.text || item.title">{{ item.title || item.text }}</td>
                   <td>
                     {{ item.likes ?? item.heat ?? "-" }}
                   </td>
                   <td>
-                    <a
-                      v-if="item.url"
-                      :href="webUrl(item.url)"
-                      target="_blank"
-                      rel="noopener"
-                      >链接</a
-                    >
-                    <span v-else>-</span>
+                    <button
+                      type="button" data-view-allowed class="source-link"
+                      :aria-label="'查看采集快照 ' + item.item_id"
+                      @click="competitorPreviewId = item.item_id"
+                    >查看快照</button>
                   </td>
+                </tr>
+                <tr v-if="!competitorSocialPageItems.length">
+                  <td colspan="4" class="text-center text-medium-emphasis">该平台暂无此类记录</td>
                 </tr>
               </tbody>
             </v-table>
+            <v-pagination
+              v-if="competitorSocialPageCount > 1"
+              v-model="competitorSocialPage"
+              data-view-allowed
+              :length="competitorSocialPageCount"
+              :total-visible="5"
+              density="comfortable"
+              class="mt-2"
+            />
+          </section>
+
+          <section v-if="competitorEcommerceItems.length" class="competitor-section sec-raw">
+            <h4>
+              电商采集
+              <small class="sec-sub">{{ competitorEcommerceItems.length }} 条，含商品和评论</small>
+            </h4>
+            <div class="collection-filters">
+              <v-btn-toggle
+                v-model="competitorEcommercePlatform"
+                mandatory
+                density="compact"
+                color="primary"
+                aria-label="电商平台"
+              >
+                <v-btn value="all">全部平台（{{ competitorEcommerceItems.length }}）</v-btn>
+                <v-btn value="taobao">淘宝/天猫（{{ competitorEcommerceCounts.taobao }}）</v-btn>
+                <v-btn value="jd">京东（{{ competitorEcommerceCounts.jd }}）</v-btn>
+              </v-btn-toggle>
+              <v-btn-toggle
+                v-model="competitorEcommerceKind"
+                mandatory
+                density="compact"
+                color="primary"
+                aria-label="电商内容类型"
+              >
+                <v-btn value="product">商品（{{ competitorEcommerceProducts.length }}）</v-btn>
+                <v-btn value="review">评论（{{ competitorEcommerceReviews.length }}）</v-btn>
+              </v-btn-toggle>
+            </div>
+            <v-table density="compact" class="competitor-table">
+              <thead>
+                <tr>
+                  <th>平台 / 类型</th>
+                  <th>商品 / 用户内容</th>
+                  <th>规格</th>
+                  <th>价格</th>
+                  <th>销量 / 互动</th>
+                  <th>来源</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-for="item in competitorEcommercePageItems" :key="item.item_id">
+                  <td>
+                    {{ competitorPlatformLabel(item.platform) }} · {{ competitorKindLabel(item.kind) }}
+                    <small class="d-block text-medium-emphasis">{{ item.item_id }}</small>
+                  </td>
+                  <td class="competitor-text" :title="item.text || item.title">{{ item.title || item.text }}</td>
+                  <td>{{ item.kind === "product" ? item.spec || "未提供" : "—" }}</td>
+                  <td>{{ item.kind === "product" ? formatCompetitorPrice(item.price) : "—" }}</td>
+                  <td>{{ item.kind === "product" ? item.sales ?? "—" : item.likes ?? item.heat ?? "—" }}</td>
+                  <td>
+                    <button
+                      type="button" data-view-allowed class="source-link"
+                      :aria-label="'查看采集快照 ' + item.item_id"
+                      @click="competitorPreviewId = item.item_id"
+                    >查看快照</button>
+                  </td>
+                </tr>
+                <tr v-if="!competitorEcommercePageItems.length">
+                  <td colspan="6" class="text-center text-medium-emphasis">该平台暂无此类记录</td>
+                </tr>
+              </tbody>
+            </v-table>
+            <v-pagination
+              v-if="competitorEcommercePageCount > 1"
+              v-model="competitorEcommercePage"
+              data-view-allowed
+              :length="competitorEcommercePageCount"
+              :total-visible="5"
+              density="comfortable"
+              class="mt-2"
+            />
           </section>
 
           <template v-if="competitorAnalysis && competitor?.analyzed_at">
@@ -1942,7 +1592,25 @@
               density="compact"
               class="mb-3"
             >
-              已补采新样本，当前分析已过期，请重新分析后再确认。
+              相关样本已更新。价格和评论已按当前样本显示，请重新分析后再确认缺口。
+            </v-alert>
+            <v-alert
+              v-else-if="competitorSupplementCompleted"
+              :type="competitor.warnings?.length ? 'info' : 'success'"
+              variant="tonal"
+              density="compact"
+              class="mb-3"
+            >
+              已根据补采结果更新报告。
+              <template v-if="competitor.warnings?.length">部分接口有提示，请查看采集记录。</template>
+            </v-alert>
+            <v-alert
+              v-if="!competitor.analysis_stale && competitorAnalysis.incomplete_groups?.length"
+              type="info" variant="tonal" density="compact" class="mb-3"
+            >
+              {{ competitorAnalysis.incomplete_groups.join("、") }}未完成模型分析。
+              <template v-if="competitorAnalysis.local_review">缺口使用本地样本统计，已按样本预选，请人工复核后确认。</template>
+              可用已保存样本重新分析，无需重新采集。
             </v-alert>
             <div class="competitor-report-head">
               <div class="competitor-report-kicker">竞品分析报告</div>
@@ -1964,7 +1632,7 @@
               </p>
             </div>
             <v-alert
-              v-if="sampleAssessment && !sampleAssessment.sufficient"
+              v-if="sampleAssessment && !sampleAssessment.sufficient && !competitor.analysis_stale && !competitorSupplementCompleted"
               type="warning"
               variant="tonal"
               density="compact"
@@ -1976,6 +1644,8 @@
                   （内容样本 {{ sampleAssessment.post_count }} 条<template
                     v-if="sampleAssessment.price_count != null"
                     >，含价格 {{ sampleAssessment.price_count }} 条</template
+                  ><template v-if="sampleAssessment.feedback_count != null"
+                    >，有效评论 {{ sampleAssessment.feedback_count }} 条</template
                   ><template v-if="samplePlatformSummary"
                     >；{{ samplePlatformSummary }}</template
                   >）
@@ -2022,10 +1692,7 @@
                   {{ competitorPlatformLabel(platform) }}
                 </v-chip>
               </div>
-              <div
-                v-if="!competitorSupplementCompleted"
-                class="step-actions mt-2"
-              >
+              <div class="step-actions mt-2">
                 <v-btn
                   size="small"
                   variant="tonal"
@@ -2036,7 +1703,7 @@
                     competitorScanning ||
                     competitorAnalyzing
                   "
-                  @click="applySampleSuggestions(true)"
+                  @click="applySampleSuggestions(false)"
                 >
                   填入补采参数
                 </v-btn>
@@ -2060,14 +1727,55 @@
             <div id="competitor-market-group" class="competitor-group">
               <span class="competitor-group-no">1</span>
               <span class="competitor-group-title">市场格局</span>
-              <span class="competitor-group-desc">内容热度 · 竞品价格带</span>
+              <span class="competitor-group-desc">场景饱和度 · 内容热度 · 竞品价格带</span>
             </div>
+            <section
+              v-if="competitorAnalysis.scene_saturation?.length"
+              class="competitor-section sec-heat"
+            >
+              <h4>
+                <span class="sec-no">{{ displayStepNo(4) }}.1</span>竞品场景分布与饱和度
+                <small class="sec-sub">仅统计本批样本中的关键词提及</small>
+              </h4>
+              <v-table density="compact" class="competitor-table">
+                <thead>
+                  <tr>
+                    <th>生活情境</th>
+                    <th>内容提及</th>
+                    <th>样本占比</th>
+                    <th>关联评论</th>
+                    <th>来源</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr v-for="row in competitorAnalysis.scene_saturation" :key="row.scene">
+                    <td><strong>{{ row.scene }}</strong></td>
+                    <td>{{ row.coverage }} / {{ row.total }}</td>
+                    <td>{{ row.share == null ? "—" : `${row.share}% · ${row.saturation}` }}</td>
+                    <td>{{ row.feedback_count }}</td>
+                    <td class="competitor-refs">
+                      <template v-for="(id, index) in [...row.item_ids, ...row.feedback_ids].slice(0, 3)" :key="id">
+                        <span v-if="index">、</span>
+                        <button
+                          v-if="competitorItemMap.has(id)"
+                          type="button"
+                          data-view-allowed
+                          class="source-link"
+                          @click="competitorPreviewId = id"
+                        >{{ id }}</button>
+                      </template>
+                    </td>
+                  </tr>
+                </tbody>
+              </v-table>
+              <p class="competitor-meta mt-2">关键词提及率只反映当前采集样本，不能单独证明竞品没有覆盖该场景。</p>
+            </section>
             <section
               v-if="competitorAnalysis.content_heatmap?.length"
               class="competitor-section sec-heat"
             >
               <h4>
-                <span class="sec-no">4.1</span>品类内容热度地图<small
+                <span class="sec-no">{{ displayStepNo(4) }}.1</span>品类内容热度地图<small
                   class="sec-sub"
                   >本轮实证</small
                 >
@@ -2092,13 +1800,11 @@
                     <td class="competitor-text">
                       <template v-for="(id, index) in row.item_ids" :key="id">
                         <span v-if="index">、</span>
-                        <a
-                          v-if="competitorItemMap.get(id)?.url"
-                          :href="webUrl(competitorItemMap.get(id)?.url)"
-                          target="_blank"
-                          rel="noopener"
-                          >《{{ competitorItemTitle(id) }}》</a
-                        >
+                        <button
+                          v-if="competitorItemMap.has(id)"
+                          type="button" data-view-allowed class="source-link"
+                          @click="competitorPreviewId = id"
+                        >《{{ competitorItemTitle(id) }}》</button>
                         <span v-else>《{{ competitorItemTitle(id) }}》</span>
                       </template>
                     </td>
@@ -2119,82 +1825,92 @@
               </v-table>
             </section>
 
-            <section
-              v-if="
-                competitorAnalysis.price_tiers?.length ||
-                competitorAnalysis.our_position?.price
-              "
-              class="competitor-section sec-price"
-            >
+            <section class="competitor-section sec-price">
               <h4>
-                <span class="sec-no">4.2</span>竞品价格带<small class="sec-sub"
-                  >电商实证</small
-                >
+                <span class="sec-no">{{ displayStepNo(4) }}.2</span>
+                竞品价格带
+                <small class="sec-sub">按商品展示价统计，规格可能不同</small>
               </h4>
-              <v-table density="compact" class="competitor-table">
+              <div class="price-overview mb-3">
+                <span v-for="band in competitorAnalysis.price_bands?.bands" :key="band.platform">
+                  <strong>{{ competitorPlatformLabel(band.platform) }} · {{ band.count }} 件</strong>
+                  {{ formatCompetitorPrice(band.min) }} – {{ formatCompetitorPrice(band.max) }} · 中位价
+                  {{ formatCompetitorPrice(band.median) }}
+                </span>
+                <v-btn
+                  v-if="!readOnly && currentStep === 4"
+                  size="small"
+                  variant="tonal"
+                  color="primary"
+                  :disabled="competitorAutoRunning || competitorScanning || competitorAnalyzing"
+                  @click="runCompetitorAutoFlow(true, true)"
+                >
+                  补采淘宝和京东（每平台 {{ competitorEcommerceCount }} 件）
+                </v-btn>
+              </div>
+              <p v-if="competitorAnalysis.pricing_advice" class="competitor-meta mb-3">
+                {{ competitorAnalysis.pricing_advice }}
+              </p>
+              <div v-if="!competitorAnalysis.price_tiers?.length" class="empty-state compact">
+                暂无可核实的商品价格，请查看电商采集记录。
+              </div>
+              <v-table
+                v-if="competitorAnalysis.price_tiers?.length || competitorAnalysis.our_position?.price"
+                density="compact"
+                class="competitor-table"
+              >
                 <thead>
                   <tr>
                     <th>层级</th>
+                    <th>平台</th>
                     <th>竞品</th>
                     <th>规格</th>
                     <th>实证价格</th>
                     <th>日服成本</th>
-                    <th>定位</th>
+                    <th>定位 / 来源</th>
                   </tr>
                 </thead>
                 <tbody>
-                  <tr
-                    v-for="(row, index) in competitorAnalysis.price_tiers"
-                    :key="row.tier + row.brand + index"
-                  >
+                  <tr v-for="(row, index) in competitorAnalysis.price_tiers" :key="row.tier + row.brand + index">
                     <td>{{ row.tier }} {{ row.tier_label }}</td>
                     <td>
-                      <a
-                        v-if="
-                          row.item_ids[0] &&
-                          competitorItemMap.get(row.item_ids[0])?.url
-                        "
-                        :href="
-                          webUrl(competitorItemMap.get(row.item_ids[0])?.url)
-                        "
-                        target="_blank"
-                        rel="noopener"
-                        >{{ row.brand }}</a
-                      >
-                      <span v-else>{{ row.brand }}</span>
+                      {{
+                        competitorPlatformLabel(row.platform || competitorItemMap.get(row.item_ids[0])?.platform)
+                      }}
+                    </td>
+                    <td>
+                      <button
+                        v-if="row.item_ids[0] && competitorItemMap.has(row.item_ids[0])"
+                        type="button" data-view-allowed class="source-link"
+                        @click="competitorPreviewId = row.item_ids[0]"
+                      >{{ row.title || row.brand }}</button>
+                      <span v-else>{{ row.title || row.brand }}</span>
                     </td>
                     <td>{{ row.spec || "-" }}</td>
                     <td>{{ row.price || "-" }}</td>
                     <td>{{ row.daily_cost || "-" }}</td>
-                    <td>{{ row.positioning || "-" }}</td>
+                    <td>
+                      {{ row.positioning }}
+                      <div class="competitor-meta">{{ displaySource(row.source) }}</div>
+                    </td>
                   </tr>
-                  <tr
-                    v-if="competitorAnalysis.our_position?.price"
-                    class="competitor-our-row"
-                  >
+                  <tr v-if="competitorAnalysis.our_position?.price" class="competitor-our-row">
                     <td><strong>本品</strong></td>
+                    <td>-</td>
                     <td>
                       <strong>{{ project.product_name }}</strong>
                     </td>
                     <td>
-                      <strong>{{
-                        competitorAnalysis.our_position.spec || "-"
-                      }}</strong>
+                      <strong>{{ competitorAnalysis.our_position.spec || "-" }}</strong>
                     </td>
                     <td>
-                      <strong>{{
-                        competitorAnalysis.our_position.price
-                      }}</strong>
+                      <strong>{{ competitorAnalysis.our_position.price }}</strong>
                     </td>
                     <td>
-                      <strong>{{
-                        competitorAnalysis.our_position.daily_cost || "-"
-                      }}</strong>
+                      <strong>{{ competitorAnalysis.our_position.daily_cost || "-" }}</strong>
                     </td>
                     <td>
-                      <strong>{{
-                        competitorAnalysis.our_position.note || "待重构"
-                      }}</strong>
+                      <strong>{{ competitorAnalysis.our_position.note || "—" }}</strong>
                     </td>
                   </tr>
                 </tbody>
@@ -2208,7 +1924,7 @@
             </div>
             <section class="competitor-section sec-gap competitor-gap-map">
               <h4>
-                <span class="sec-no">4.3</span>内容缺口地图<small
+                <span class="sec-no">{{ displayStepNo(4) }}.3</span>内容缺口地图<small
                   class="sec-sub sec-sub-key"
                   >核心产出</small
                 >
@@ -2296,22 +2012,17 @@
                       <div v-if="gap.item_ids.length" class="competitor-refs">
                         <template v-for="(id, index) in gap.item_ids" :key="id">
                           <span v-if="index">、</span>
-                          <a
-                            v-if="competitorItemMap.get(id)?.url"
-                            :href="webUrl(competitorItemMap.get(id)?.url)"
-                            target="_blank"
-                            rel="noopener"
-                            >《{{ competitorItemTitle(id) }}》</a
-                          >
+                          <button
+                            v-if="competitorItemMap.has(id)"
+                            type="button" data-view-allowed class="source-link"
+                            @click="competitorPreviewId = id"
+                          >《{{ competitorItemTitle(id) }}》</button>
                           <span v-else>《{{ competitorItemTitle(id) }}》</span>
                         </template>
                       </div>
                     </td>
                     <td>
                       {{ gap.action || gap.entry_angle || "-" }}
-                      <div v-if="gap.our_scene_no">
-                        <small>对应场景 {{ gap.our_scene_no }}</small>
-                      </div>
                     </td>
                     <td>
                       <v-checkbox
@@ -2325,6 +2036,7 @@
                       <v-btn-toggle
                         v-if="gap.selected"
                         v-model="gap.priority"
+                        mandatory
                         density="compact"
                         color="primary"
                         divided
@@ -2338,7 +2050,7 @@
                 </tbody>
               </v-table>
               <div v-else class="empty-state">
-                样本不足以判断内容缺口，请补采后重新分析。
+                {{ competitorSupplementCompleted ? "一键补采分析已完成，暂未识别到可确认的内容缺口。" : "样本不足以判断内容缺口，请补采后重新分析。" }}
               </div>
             </section>
 
@@ -2346,7 +2058,7 @@
               v-if="competitorAnalysis.trust_anchors?.length"
               class="competitor-section sec-trust"
             >
-              <h4><span class="sec-no">4.4</span>信任锚类型分析</h4>
+              <h4><span class="sec-no">{{ displayStepNo(4) }}.4</span>信任锚类型分析</h4>
               <v-table density="compact" class="competitor-table">
                 <thead>
                   <tr>
@@ -2391,32 +2103,37 @@
             </div>
             <section class="competitor-section sec-formula">
               <h4>
-                <span class="sec-no">4.5</span>内容公式<small class="sec-sub"
-                  >可参考模板库</small
-                >
+                <span class="sec-no">{{ displayStepNo(4) }}.5</span>
+                内容公式
+                <small class="sec-sub">可参考模板库</small>
               </h4>
-              <div class="competitor-grid">
-                <article
-                  v-for="tpl in competitorAnalysis.formula_templates"
-                  :key="tpl.template_id"
-                  class="competitor-card formula-card"
-                >
-                  <span class="formula-platform">{{
-                    competitorPlatformLabel(tpl.platform)
-                  }}</span>
-                  <div class="formula-step formula-open">
-                    <span class="formula-label">开头</span>
-                    <span>{{ tpl.opening || "-" }}</span>
-                  </div>
-                  <div class="formula-step formula-middle">
-                    <span class="formula-label">中间</span>
-                    <span>{{ tpl.middle || "-" }}</span>
-                  </div>
-                  <div class="formula-step formula-end">
-                    <span class="formula-label">结尾</span>
-                    <span>{{ tpl.ending || "-" }}</span>
-                  </div>
-                </article>
+              <div v-for="group in competitorReportGroups" :key="group.label" class="platform-output-group">
+                <h5>{{ group.label }}</h5>
+                <div class="competitor-grid">
+                  <article
+                    v-for="tpl in group.templates"
+                    :key="tpl.template_id"
+                    class="competitor-card formula-card"
+                  >
+                    <span class="formula-platform">{{ competitorPlatformLabel(tpl.platform) }}</span>
+                    <div class="formula-step formula-open">
+                      <span class="formula-label">开头</span>
+                      <span>{{ tpl.opening || "-" }}</span>
+                    </div>
+                    <div class="formula-step formula-middle">
+                      <span class="formula-label">中间</span>
+                      <span>{{ tpl.middle || "-" }}</span>
+                    </div>
+                    <div class="formula-step formula-end">
+                      <span class="formula-label">结尾</span>
+                      <span>{{ tpl.ending || "-" }}</span>
+                    </div>
+                    <small class="competitor-refs">
+                      {{ tpl.reference_only ? "样本参考" : "模型分析" }} · {{ tpl.item_ids.join("、") }}
+                    </small>
+                  </article>
+                </div>
+                <div v-if="!group.templates.length" class="empty-state compact">暂无可引用的内容公式。</div>
               </div>
             </section>
 
@@ -2424,7 +2141,7 @@
               v-if="competitorAnalysis.competitor_signals?.length"
               class="competitor-section sec-signal"
             >
-              <h4><span class="sec-no">4.6</span>竞品入场信号</h4>
+              <h4><span class="sec-no">{{ displayStepNo(4) }}.6</span>竞品入场信号</h4>
               <div class="signal-list">
                 <div
                   v-for="sig in competitorAnalysis.competitor_signals"
@@ -2450,9 +2167,9 @@
             </div>
             <section class="competitor-section sec-voice">
               <h4>
-                <span class="sec-no">4.7</span>用户真实评论<small
+                <span class="sec-no">{{ displayStepNo(4) }}.7</span>用户真实评论<small
                   class="sec-sub"
-                  >勾选后导入场景用户原话</small
+                  >勾选后保存至用户原话样本池</small
                 >
               </h4>
               <div
@@ -2507,6 +2224,11 @@
                   </blockquote>
                   <small class="voice-meta">
                     {{ competitorPlatformLabel(voice.platform) }}
+                    <button
+                      v-if="competitorItemMap.has(voice.item_id)"
+                      type="button" data-view-allowed class="source-link"
+                      @click="competitorPreviewId = voice.item_id"
+                    >查看原文 {{ voice.item_id }}</button>
                     <template v-if="voice.likes != null">
                       · 赞 {{ voice.likes }}</template
                     >
@@ -2520,28 +2242,31 @@
                 v-if="!competitorAnalysis.user_voices.length"
                 class="empty-state"
               >
-                用户原话样本不足，请补采评论。
+                当前没有可引用的相关评论。
               </div>
             </section>
 
             <section class="competitor-section sec-platform">
               <h4>
-                <span class="sec-no">4.8</span>平台调性<small class="sec-sub"
-                  >分平台策略</small
-                >
+                <span class="sec-no">{{ displayStepNo(4) }}.8</span>
+                平台调性
+                <small class="sec-sub">分平台策略</small>
               </h4>
-              <div class="competitor-grid">
-                <article
-                  v-for="row in competitorAnalysis.platform_strategy"
-                  :key="row.platform"
-                  class="competitor-card"
-                >
-                  <div class="platform-name">{{ row.platform_label }}</div>
-                  <div v-if="row.tone" class="platform-tone">
-                    调性：{{ row.tone }}
-                  </div>
-                  <div class="platform-strategy">{{ row.strategy }}</div>
-                </article>
+              <div v-for="group in competitorReportGroups" :key="group.label" class="platform-output-group">
+                <h5>{{ group.label }}</h5>
+                <div class="competitor-grid">
+                  <article v-for="row in group.strategies" :key="row.platform" class="competitor-card">
+                    <div class="platform-name">
+                      {{ row.platform_label || competitorPlatformLabel(row.platform) }}
+                    </div>
+                    <div v-if="row.tone" class="platform-tone">调性：{{ row.tone }}</div>
+                    <div class="platform-strategy">{{ row.strategy }}</div>
+                    <small class="competitor-refs">
+                      {{ row.reference_only ? "样本参考" : "模型分析" }} · {{ row.item_ids.join("、") }}
+                    </small>
+                  </article>
+                </div>
+                <div v-if="!group.strategies.length" class="empty-state compact">暂无可引用的平台策略。</div>
               </div>
             </section>
 
@@ -2559,9 +2284,16 @@
           <div id="competitor-step-actions" class="step-actions">
             <span class="competitor-meta">
               已选蓝海切口 {{ selectedGapCount }} 个（P0
-              {{ selectedP0Count }} 个） · 导入原话
+              {{ selectedP0Count }} 个）
+              <strong v-if="competitorGaps.length && !selectedP0Count" class="text-warning">
+                请勾选至少一个切口并设为 P0，或点击“仅选建议 P0”。
+              </strong>
+              · 导入原话
               {{ competitorVoiceImports.length }} 条 · 返工：遗漏头部品牌 /
-              缺口过于激进 / 样本不足 → 补采或重新分析
+              缺口判断过于激进
+              <template v-if="!competitorSupplementCompleted">
+                / 样本不足时补采或重新分析
+              </template>
             </span>
             <v-btn
               color="primary"
@@ -2575,6 +2307,308 @@
                   : "确认竞品地图与蓝海切口，进入场景生成"
               }}
             </v-btn>
+          </div>
+        </div>
+
+        <div v-else-if="activeStep === 5" id="scene-step" class="step-panel scene-step-panel">
+          <div class="step-intro">
+            <div>
+              <h3>场景生成 · 翻译引擎 + 真实评论驱动</h3>
+              <p>
+                先把 Step 2 已验证的强证据或弱证据卖点翻译成用户此刻正在经历的生活场景，再结合竞品内容热度、竞品缺口、信任锚、入场信号和平台高赞评论校准表达。无证据卖点不会参与场景构建。
+              </p>
+            </div>
+            <v-chip color="amber-darken-2" variant="tonal">
+              已选 {{ selectedSceneCount }} / {{ MIN_SELECTED_SCENES }}—{{ MAX_SELECTED_SCENES }} 个重点场景
+            </v-chip>
+          </div>
+
+          <v-alert
+            v-if="project?.product_type === 'RX'"
+            type="warning"
+            variant="tonal"
+            density="compact"
+            class="mb-3"
+          >
+            处方药场景仅用于患者服务或专业医学教育，不能直接用于大众平台投放。
+          </v-alert>
+
+          <v-alert v-if="!scenePrerequisites.ready" type="warning" variant="tonal" density="compact" class="mb-3 scene-prerequisite-alert" role="status">
+            {{ scenePrerequisites.reason }}。当前不会执行场景生成，已有历史场景仍可查看。
+          </v-alert>
+
+          <section class="scene-translation-board" aria-labelledby="scene-translation-title">
+            <h4 id="scene-translation-title" class="scene-translation-title">
+              <span>{{ project?.product_name || "当前产品" }}<template v-if="dimensionSourceText"> · 从「{{ dimensionSourceText }}」</template>到多种客群</span>
+            </h4>
+            <div class="scene-translation-layout">
+              <section class="scene-source-panel" aria-label="说明书输入与四个维度">
+                <div class="scene-input-block">
+                  <h5 class="scene-input-label">输入 · 说明书原文</h5>
+                  <p class="scene-source-original" tabindex="0">{{ dimensionSourceText || "暂无说明书功能主治原文，请先补充产品资料。" }}</p>
+                </div>
+                <div class="scene-dimensions-block">
+                  <h5 class="scene-input-label">AI 先拆出四个维度</h5>
+                  <div class="scene-dimension-grid">
+                    <article v-for="row in dimensionFlowRows" :key="row.code" class="scene-dimension-card">
+                      <span>{{ row.label }}</span>
+                      <strong>{{ row.text || "待补充" }}</strong>
+                    </article>
+                  </div>
+                </div>
+              </section>
+
+              <div class="scene-translation-bridge" aria-hidden="true">
+                <span>AI 翻译</span>
+                <span class="scene-translation-arrow"><v-icon icon="mdi-arrow-right" size="28" /></span>
+              </div>
+
+              <div class="scene-translation-results" aria-label="客群场景转译摘要">
+                <article v-for="card in sceneTranslationCards" :key="card.sceneId" class="scene-translation-card">
+                  <header>
+                    <span class="scene-translation-code">{{ card.code }}</span>
+                    <h5>{{ card.title }}</h5>
+                  </header>
+                  <p class="scene-translation-audience">{{ card.audience }}</p>
+                  <blockquote v-if="card.voice" class="scene-translation-quote">{{ card.voice.quote || card.voice.text }}</blockquote>
+                  <p v-else class="scene-translation-pending">暂无可展示的直接情境原话，请补充对应评论并复核。</p>
+                  <p v-if="card.voice" class="scene-translation-source">
+                    {{ competitorPlatformLabel(card.voice.platform) }} · 直接情境评论
+                    <a v-if="safeCompetitorUrl(card.voice.url)" :href="safeCompetitorUrl(card.voice.url)" target="_blank" rel="noopener noreferrer">查看来源<span class="scene-sr-only"> · {{ card.code }}</span></a>
+                  </p>
+                  <p class="scene-translation-search"><span>TA 搜的是</span>{{ card.search || "搜索表达待补充" }}</p>
+                  <p :class="['scene-translation-hook', { 'is-pending': !card.hook }]">{{ card.hook ? `【${card.hook}】` : "内容切入点待补充" }}</p>
+                  <button type="button" class="scene-translation-detail" @click="jumpToScene(card.sceneId)">查看完整场景 {{ card.sceneNo }}<v-icon icon="mdi-arrow-right" size="16" /></button>
+                </article>
+                <div v-if="!sceneTranslationCards.length" class="scene-translation-empty" role="status">
+                  <v-icon icon="mdi-text-box-search-outline" size="36" />
+                  <h5>等待生成客群场景</h5>
+                  <p>完成卖点验证与竞品扫描后，点击下方生成按钮。这里将展示场景对应的真实评论、搜索表达和内容切入点。</p>
+                </div>
+              </div>
+            </div>
+            <p v-if="sceneTranslationCards.length" class="scene-translation-caption">优先展示已选场景，共 {{ sceneTranslationCards.length }} 个转译摘要。完整候选、6 条原话和人工确认位于下方。</p>
+            <details class="scene-translation-method">
+              <summary>查看四层转译流程与扫描依据</summary>
+              <div class="scene-translation-flow">
+                <span><b>1</b> 症状关键词解构</span>
+                <span><b>2</b> 人群画像推演</span>
+                <span><b>3</b> 时间 + 地点 + 触发事件</span>
+                <span><b>4</b> 医学术语翻译成内心独白</span>
+              </div>
+              <div class="scene-source-stats">
+                <span><b>{{ competitorAnalysis?.content_heatmap?.length || 0 }}</b> 个热度主题</span>
+                <span><b>{{ competitorGaps.length }}</b> 个内容缺口</span>
+                <span><b>{{ competitorAnalysis?.trust_anchors?.length || 0 }}</b> 类信任锚</span>
+                <span><b>{{ sceneFeedbackSampleCount }}</b> 条评论样本</span>
+              </div>
+            </details>
+          </section>
+
+          <div class="scene-toolbar">
+            <div>
+              <strong>候选场景 {{ sceneCandidates.length }} 个</strong>
+              <small>系统自动勾选证据与 6 条原话齐全的前 3 个，可调整为 {{ MIN_SELECTED_SCENES }}—{{ MAX_SELECTED_SCENES }} 个重点场景</small>
+            </div>
+            <div class="scene-toolbar-actions">
+              <v-btn
+                color="primary"
+                variant="tonal"
+                prepend-icon="mdi-auto-fix"
+                :loading="sceneGenerating"
+                :disabled="readOnly || currentStep !== 5 || !scenePrerequisites.ready || competitorAnalyzing"
+                @click="generateSceneCandidates"
+              >{{ sceneCandidates.length ? "返工 / 重新生成翻译场景" : "生成 8—12 个场景候选" }}</v-btn>
+              <v-btn
+                size="small"
+                variant="text"
+                :disabled="readOnly || currentStep !== 5 || !sceneCandidates.length"
+                @click="selectRecommendedScenes"
+              >恢复推荐勾选</v-btn>
+            </div>
+          </div>
+
+          <section v-if="sceneCandidates.length" class="scene-priority-matrix" aria-labelledby="scene-priority-title">
+            <h4 id="scene-priority-title">场景优先级矩阵</h4>
+            <p>样本热度按本轮直接相关评论估算。内容可做度结合已验证卖点、原话数量与竞品缺口计算，均需人工复核。</p>
+            <div class="scene-matrix-scroll">
+              <table>
+                <thead><tr><th scope="col">场景</th><th scope="col">样本热度</th><th scope="col">内容可做度</th><th scope="col">推荐优先级</th></tr></thead>
+                <tbody>
+                  <tr v-for="scene in sceneCandidates" :key="scene.scene_id">
+                    <td><button type="button" @click="jumpToScene(scene.scene_id)">{{ scene.scene_no }} {{ scene.title || scene.name }}</button></td>
+                    <td>{{ scene.priority_metrics?.sample_count ?? scene.direct_voice_count ?? 0 }} 条直接相关评论 <small>{{ Math.round((scene.priority_metrics?.sample_share || 0) * 100) }}%</small></td>
+                    <td>{{ sceneReadinessText(scene) }}</td>
+                    <td><v-chip size="x-small" variant="tonal" :color="scene.priority === 'P0' ? 'error' : scene.priority === 'P1' ? 'warning' : 'default'">{{ scene.priority || "P2" }} {{ priorityTierText(scene.priority || "P2") }}</v-chip></td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </section>
+          <v-alert v-if="sceneCandidates.length < 8" type="info" variant="tonal" density="compact" class="mb-4">
+            当前可核实情境 {{ sceneCandidates.length }} 个，目标为 8—12 个。请补充覆盖不同生活情境的真实评论后重新生成，系统不会用重复场景凑数。
+          </v-alert>
+
+          <div v-if="sceneCandidates.length" class="scene-candidate-grid">
+            <article
+              v-for="scene in sceneCandidates"
+              :key="scene.scene_id"
+              :id="sceneAnchor(scene.scene_id)"
+              :class="['scene-candidate-card', { selected: scene.selected }]"
+            >
+              <header class="scene-candidate-head">
+                <v-checkbox
+                  v-model="scene.selected"
+                  hide-details
+                  density="compact"
+                  color="primary"
+                  :disabled="readOnly || currentStep !== 5 || (!scene.selected && selectedSceneCount >= MAX_SELECTED_SCENES)"
+                />
+                <div class="scene-candidate-title">
+                  <span class="scene-no">{{ scene.scene_no || `S${String(sceneCandidates.indexOf(scene) + 1).padStart(2, '0')}` }}</span>
+                  <strong>{{ scene.title || scene.name }}</strong>
+                  <small>{{ scene.target_audience }} · 情境样本占比 {{ Math.round((scene.evidence_coverage || 0) * 100) }}%</small>
+                </div>
+                <v-chip
+                  size="x-small"
+                  variant="tonal"
+                  :color="scene.priority === 'P0' ? 'error' : scene.priority === 'P1' ? 'warning' : 'default'"
+                >{{ scene.priority || "P2" }} {{ priorityTierText(scene.priority || "P2") }}</v-chip>
+              </header>
+
+              <div class="scene-proof-badge">
+                <v-icon icon="mdi-comment-quote-outline" size="15" /> 源自真实评论 · {{ sceneVoiceCount(scene) }} / 6 条
+                <v-chip size="x-small" variant="tonal" :color="scene.evidence_gate === 'strong' ? 'success' : 'warning'">
+                  {{ scene.evidence_gate === 'strong' ? '🟢 强证据' : scene.evidence_gate === 'weak' ? '🟡 弱证据' : '证据待复核' }}
+                </v-chip>
+              </div>
+              <dl class="scene-candidate-details">
+                <dt>症状关键词</dt>
+                <dd>{{ (scene.symptom_keywords || []).join(" / ") || "由已验证功效卖点拆解" }}</dd>
+                <dt>生活情境</dt>
+                <dd>{{ scene.life_context || sceneLifeContext(scene) }}</dd>
+                <dt>目标人群</dt>
+                <dd>{{ scene.target_audience || "必须与已验证人群卖点一致" }}</dd>
+                <dt>核心痛点</dt>
+                <dd>{{ scene.core_pain || scene.emotional_pain || "待补充" }}</dd>
+                <dt>情绪痛点</dt>
+                <dd>{{ scene.emotional_pain || scene.core_pain || "待补充" }}</dd>
+                <dt>搜索关键词</dt>
+                <dd>{{ (scene.search_keywords || []).join(" / ") || "从生活情境生成搜索表达" }}</dd>
+                <dt>需求 / 痛点反推</dt>
+                <dd>{{ scene.opportunity || "从真实评论提取用户当下需求，并核对竞品是否已回应。" }}</dd>
+                <dt>竞品缺口</dt>
+                <dd>{{ sceneGapText(scene) }}</dd>
+                <dt>内容钩子</dt>
+                <dd>{{ scene.content_hook || "把具体情境和可核实的产品信息放在开头。" }}</dd>
+                <dt>推荐信任锚</dt>
+                <dd>{{ (scene.trust_anchors || []).join(" + ") || "用户体验 + 说明书原文" }}</dd>
+                <dt>建议平台</dt>
+                <dd>{{ (scene.recommended_platforms || []).map(competitorPlatformLabel).join("、") || "待结合扫描结果确认" }}</dd>
+              </dl>
+
+              <div class="scene-elements-row">
+                <span>场景三要素</span>
+                <b>{{ scene.scene_elements?.time || scene.time_of_day || "日常时段" }}</b>
+                <b>{{ scene.scene_elements?.location || scene.location || "生活场所" }}</b>
+                <b>{{ scene.scene_elements?.trigger || scene.trigger || "症状出现" }}</b>
+              </div>
+              <blockquote v-if="scene.inner_monologue" class="scene-monologue">“{{ scene.inner_monologue }}”</blockquote>
+
+              <section v-if="scene.seeding_content" class="scene-seeding-preview">
+                <span class="section-kicker">由场景反推内容 · 待审核草稿</span>
+                <h5>{{ scene.seeding_content.title }}</h5>
+                <p>{{ scene.seeding_content.body }}</p>
+                <dl v-if="scene.talk_tracks?.length" class="scene-talk-tracks">
+                  <template v-for="track in scene.talk_tracks" :key="track.label"><dt>{{ track.label }}</dt><dd>{{ track.text }}</dd></template>
+                </dl>
+                <small>评论用于识别用户需求，草稿须经人工与合规确认后使用。</small>
+              </section>
+              <div class="scene-product-context">
+                <span>品牌与产品</span><b>{{ (scene.brand_product || []).join("、") || project?.product_name || "待核对" }}</b>
+                <span>现有渠道</span><b>{{ (scene.existing_channels || []).join("、") || "品名与说明书未提供已核实渠道" }}</b>
+              </div>
+              <div class="scene-quote-section">
+                <strong>用户原话锚点 · {{ sceneVoiceCount(scene) }} / 6 条</strong>
+                <ul>
+                  <li v-for="voice in (scene.user_voices || []).slice(0, 6)" :key="voice.item_id || voice.quote">
+                    <span>「{{ voice.quote || voice.text }}」</span>
+                    <small>{{ competitorPlatformLabel(voice.platform) }}<template v-if="voice.source"> · {{ voice.source }}</template><template v-if="voice.likes != null"> · 赞 {{ voice.likes }}</template> · {{ voice.relation === "background" ? "同适应症背景评论" : "直接情境评论" }}<a v-if="safeCompetitorUrl(voice.url)" :href="safeCompetitorUrl(voice.url)" target="_blank" rel="noopener noreferrer">查看来源</a><span v-else> · 来源编号 {{ voice.item_id || "待核对" }}</span></small>
+                  </li>
+                </ul>
+              </div>
+              <div class="tag-row" v-if="scene.tags?.length">
+                <v-chip v-for="tag in scene.tags" :key="tag" size="x-small" variant="tonal">{{ tag }}</v-chip>
+              </div>
+              <div class="linked-claims" v-if="verifiedSceneClaims(scene).length">
+                <span class="linked-label">关联已验证卖点：</span>
+                <v-chip v-for="claim in verifiedSceneClaims(scene)" :key="claim.claim_id || claim.claim_no" size="x-small" :color="claim.evidence_level === 'strong' ? 'success' : 'warning'" variant="tonal">
+                  {{ claim.claim_no || claim.claim_id }} · {{ claim.text }} · {{ claim.evidence_level === 'strong' ? '🟢 强证据' : '🟡 弱证据' }}
+                </v-chip>
+              </div>
+              <div v-if="scene.content_count" class="scene-content-links">
+                <span class="linked-label">已生成内容 {{ scene.content_count }} 条：</span>
+                <v-btn
+                  v-for="ref in (scene.content_refs || []).slice(0, 6)"
+                  :key="ref.content_id"
+                  size="x-small"
+                  variant="tonal"
+                  color="secondary"
+                  class="mr-1 mb-1"
+                  @click="jumpToLinkedContent(ref.content_id)"
+                >{{ ref.platform || "内容" }} · {{ ref.title || "查看" }}</v-btn>
+              </div>
+              <v-alert v-if="sceneVoiceCount(scene) < 6" type="warning" variant="tonal" density="compact" class="scene-evidence-warning">
+                真实评论不足 6 条，请补充采集。不会重复引用或编写用户原话。
+              </v-alert>
+              <v-alert v-if="!verifiedSceneClaims(scene).length" type="error" variant="tonal" density="compact" class="scene-evidence-warning">
+                未关联 Step 2 的强证据或弱证据卖点，不能作为重点场景确认。
+              </v-alert>
+              <div v-if="!readOnly && currentStep === 5" class="scene-review-row">
+                <v-btn-toggle v-model="scene.priority" mandatory density="compact" color="primary" divided>
+                  <v-btn value="P0" size="x-small">P0 首打</v-btn>
+                  <v-btn value="P1" size="x-small">P1 重点</v-btn>
+                  <v-btn value="P2" size="x-small">P2 差异化</v-btn>
+                </v-btn-toggle>
+                <v-text-field v-model="scene.note" label="批注（可选）" density="compact" variant="outlined" hide-details maxlength="200" />
+              </div>
+            </article>
+          </div>
+          <div v-else class="empty-state scene-empty-state">
+            请先完成竞品分析，再生成场景候选。目标为 8—12 个，按真实评论和内容缺口去重，样本不足时提示补采。
+          </div>
+
+          <section class="scene-review-signoff">
+            <div class="scene-review-signoff-head">
+              <div>
+                <span class="section-kicker">STEP 3 · 人工确认节点</span>
+                <h4>市场部 / 品牌经理确认场景翻译</h4>
+                <p>请确认用户语境、人群画像、内心独白和已验证卖点关联。返工原因包括书面化、画像偏离、原话不真实或关联无证据卖点。</p>
+              </div>
+              <v-chip variant="tonal" color="primary">场景选定清单 + 批注留痕</v-chip>
+            </div>
+            <div class="scene-review-checks">
+              <v-checkbox v-for="check in SCENE_REVIEW_CHECKS" :key="check.value" v-model="sceneReviewChecks" :value="check.value" :label="check.label" hide-details density="compact" :disabled="readOnly || currentStep !== 5" />
+            </div>
+            <div class="scene-review-signoff-fields">
+              <v-text-field v-model="sceneReviewerName" label="确认人姓名" placeholder="市场部或品牌经理" density="compact" variant="outlined" hide-details="auto" :disabled="readOnly || currentStep !== 5" />
+              <v-select v-model="sceneReviewerRole" :items="SCENE_REVIEWER_ROLES" label="确认人角色" density="compact" variant="outlined" hide-details="auto" :disabled="readOnly || currentStep !== 5" />
+              <v-textarea v-model="sceneReviewComment" label="确认批注 / 返工说明" placeholder="记录强打、弱打、删除及需要重新翻译的场景" density="compact" variant="outlined" rows="2" hide-details="auto" maxlength="500" :disabled="readOnly || currentStep !== 5" />
+            </div>
+            <div class="scene-rework-row">
+              <v-select v-model="sceneReworkReason" :items="SCENE_REWORK_REASONS" label="申请返工原因" placeholder="场景过于书面化、人群偏离等" density="compact" variant="outlined" hide-details="auto" :disabled="readOnly || currentStep !== 5" />
+              <v-btn variant="tonal" color="warning" :disabled="readOnly || currentStep !== 5 || !sceneReworkReason || !sceneReviewComment.trim()" @click="requestSceneRework">申请场景返工 / 重新翻译</v-btn>
+            </div>
+          </section>
+
+          <div class="step-actions split">
+            <span class="competitor-meta">每个重点场景须保留 6 条不同的真实平台原话作为场景真实度锚点。重点场景需选择 {{ MIN_SELECTED_SCENES }}—{{ MAX_SELECTED_SCENES }} 个，并完成市场部 / 品牌经理确认。</span>
+            <v-btn
+              color="primary"
+              :loading="actionLoading"
+              :disabled="readOnly || currentStep !== 5 || selectedSceneCount < MIN_SELECTED_SCENES || selectedSceneCount > MAX_SELECTED_SCENES || !sceneReviewSignerReady || sceneCandidates.some((scene) => scene.selected && (sceneVoiceCount(scene) < 6 || !verifiedSceneClaims(scene).length))"
+              @click="confirmScenes"
+            >确认重点场景，进入合规过滤</v-btn>
           </div>
         </div>
 
@@ -2740,7 +2774,7 @@
           <template v-if="complianceFilter && filterScanned">
             <section class="compliance-section compliance-results-section">
               <header>
-                <h4>5.1 三级过滤结果</h4>
+                <h4>{{ displayStepNo(6) }}.1 三级过滤结果</h4>
                 <div class="tag-row">
                   <v-chip
                     size="small"
@@ -3552,15 +3586,15 @@
               <div class="batch-report-kicker">CONTENT PRODUCTION PLAN</div>
               <h3>批量内容生产规划</h3>
               <blockquote class="competitor-report-source">
-                 {{ contentBatch.scene_count }}
-                {{ contentBatch.gap_count }} 产出
-                {{ contentBatch.topic_count }} 选题矩阵<template
+                根据已确认卖点、竞品分析与现有渠道，围绕
+                {{ contentBatch.gap_count }} 个内容缺口，规划
+                {{ contentBatch.topic_count }} 个选题<template
                   v-if="batchSampleContents.length"
                 >
-                  + {{ batchSampleContents.length }} 条完整示范内容</template
-                >，一次输入跨 {{ batchContentGroups.length }} 个平台产出
+                  ，含 {{ batchSampleContents.length }} 条完整示范内容</template
+                >，覆盖 {{ batchContentGroups.length }} 个平台，共
                 {{ batchFullContents.length }}
-                条内容，覆盖一个月分发量。全量内容在选题矩阵确认后按勾选与排期分发。
+                条内容。全量内容在选题矩阵确认后按勾选与排期分发。
               </blockquote>
               <p class="competitor-meta">
                 {{ completionMeta(contentBatch.generated_at, "generate_content_batch") }} · 渠道
@@ -3575,11 +3609,11 @@
               class="mb-3"
             >
               {{ contentBatch.failed_groups.join("、") }}
-              未完成，可在 6.2 对应平台点击「分平台返工」重新生成。
+              未完成，可在下方对应平台点击「分平台返工」重新生成。
             </v-alert>
 
             <h4 class="batch-section-title">
-              <span class="batch-section-no">6.1</span>
+              <span class="batch-section-no">{{ displayStepNo(9) }}.1</span>
               {{ contentBatch.topic_count }} 选题矩阵（{{
                 contentBatch.channels.includes("小红书图文")
                   ? "小红书为主战场"
@@ -3592,10 +3626,8 @@
               class="batch-group batch-topic-group"
             >
               <h5>
-                {{ group.scene_no || group.group }}
-                {{
-                  group.group_name !== group.group ? group.group_name : ""
-                }}（{{ group.topics.length }}条）
+                <template v-if="group.scene_no">历史分组 · </template>
+                {{ group.group_name || group.theme || group.group }}（{{ group.topics.length }}条）
               </h5>
               <ol :start="group.topics[0]?.no || 1">
                 <li v-for="topic in group.topics" :key="topic.no">
@@ -3667,8 +3699,8 @@
             <template v-if="batchSampleContents.length">
               <div class="batch-channel-head batch-section-heading">
                 <h4 class="batch-section-title">
-                  <span class="batch-section-no">6.2</span>
-                  完整示范内容 {{ batchSampleContents.length }} 条
+                  <span class="batch-section-no">{{ displayStepNo(9) }}.2</span>
+                  示范内容索引 {{ batchSampleContents.length }} 条
                 </h4>
                 <v-btn
                   size="x-small"
@@ -3687,206 +3719,42 @@
                 >
               </div>
               <p class="competitor-meta">
-                配图按每条素材清单逐张生成，画幅：小红书/抖音 3:4 · 视频号封面
+                完整示范内容与配图统一呈现在下方分平台卡片，可从索引直接跳转。配图画幅为小红书/抖音 3:4 · 视频号封面
                 6:7 · 公众号头图 2.35:1。
                 <template v-if="completionMeta(null, 'generate_content_images')">
                   {{ completionMeta(null, "generate_content_images") }}
                 </template>
               </p>
-              <div
-                v-for="sample in batchSampleContents"
-                :key="`demo-${sample.content_id}`"
-                class="batch-sample batch-demo"
-              >
-                <h5>
-                  【示范{{ sample.sample_no
-                  }}{{ sample.scene_no ? `·${sample.scene_no}` : "" }}
-                  {{ sceneNameOf(sample.scene_no) || sample.channel }}】
-                  <v-chip size="x-small" variant="tonal" class="ml-1">{{
-                    sample.channel
-                  }}</v-chip>
-                  <v-chip
-                    v-if="sample.compliance_label"
-                    size="x-small"
-                    variant="tonal"
-                    :color="complianceLabelColor(sample.compliance_label)"
-                    >{{ sample.compliance_label_text }}</v-chip
-                  >
-                </h5>
-                <blockquote class="batch-demo-body">
-                  <p v-if="sample.title">标题：{{ sample.title }}</p>
-                  <template
-                    v-for="(block, blockIndex) in demoBlocks(
-                      sample.body || sample.content || '',
-                    )"
-                    :key="`${sample.content_id}-b${blockIndex}`"
-                  >
-                    <ul v-if="block.type === 'ul'">
-                      <li
-                        v-for="(line, lineIndex) in block.lines"
-                        :key="lineIndex"
-                      >
-                        <template
-                          v-for="(part, partIndex) in boldParts(line)"
-                          :key="partIndex"
-                          ><b v-if="part.bold">{{ part.text }}</b
-                          ><template v-else>{{ part.text }}</template></template
-                        >
-                      </li>
-                    </ul>
-                    <p v-else>
-                      <template
-                        v-for="(line, lineIndex) in block.lines"
-                        :key="lineIndex"
-                        ><br v-if="lineIndex" /><template
-                          v-for="(part, partIndex) in boldParts(line)"
-                          :key="partIndex"
-                          ><b v-if="part.bold">{{ part.text }}</b
-                          ><template v-else>{{ part.text }}</template></template
-                        ></template
-                      >
-                    </p>
-                  </template>
-                  <p v-if="sample.hashtags?.length">
-                    {{
-                      sample.hashtags
-                        .map((tag) => `#${tag.replace(/^#/, "")}`)
-                        .join(" ")
-                    }}
-                  </p>
-                </blockquote>
-                <!-- 示范内容配图与分平台内容一致的 3 列网格排版，每张可单独重生/放大/下载 -->
-                <div
-                  v-if="sample.images?.length"
-                  class="content-image-grid content-image-grid--current"
-                >
-                  <figure
-                    v-for="image in sample.images"
-                    :key="`demo-${image.filename}`"
-                    class="content-image"
-                  >
-                    <img
-                      v-if="imageUrls[image.filename]"
-                      :src="imageUrls[image.filename]"
-                      :alt="image.asset"
-                      :title="image.prompt"
-                      :style="
-                        aspectStyle(
-                          image.aspect || channelAspect(sample.channel),
-                        )
-                      "
-                      class="content-image-clickable"
-                      @click="openImagePreview(sample, image)"
-                    />
-                    <div
-                      v-else
-                      class="content-image-loading"
-                      :style="
-                        aspectStyle(
-                          image.aspect || channelAspect(sample.channel),
-                        )
-                      "
+              <ol class="batch-demo-index">
+                <li v-for="sample in batchSampleContents" :key="sample.content_id">
+                  <div>
+                    <strong>示范{{ sample.sample_no }} · {{ sample.title || batchContentChannel(sample) }}</strong>
+                    <small>
+                      {{ batchContentChannel(sample) }}
+                      <template v-if="sample.scene_no"> · 历史编号 {{ sample.scene_no }}</template>
+                    </small>
+                    <v-chip
+                      v-if="sample.compliance_label"
+                      size="x-small"
+                      variant="tonal"
+                      :color="complianceLabelColor(sample.compliance_label)"
+                      >{{ sample.compliance_label_text }}</v-chip
                     >
-                      加载中…
-                    </div>
-                    <figcaption>
-                      <span class="content-image-caption" :title="image.asset">
-                        图{{ image.index }}（{{
-                          image.aspect || channelAspect(sample.channel)
-                        }}）：{{ image.asset }}
-                        <small v-if="image.model">（{{ image.model }}）</small>
-                      </span>
-                      <div class="content-image-actions">
-                      <v-btn
-                        size="x-small"
-                        variant="text"
-                        icon="mdi-refresh"
-                        :disabled="
-                          !canRegenerateContentImages || Boolean(imageLoading)
-                        "
-                        :aria-label="`重新生成图${image.index}`"
-                        title="单张重新生成"
-                        @click="generateContentImages(sample, [image.index])"
-                      />
-                      <v-btn
-                        v-if="imageUrls[image.filename]"
-                        size="x-small"
-                        variant="text"
-                        icon="mdi-magnify-plus-outline"
-                        :aria-label="`放大图${image.index}`"
-                        title="放大查看"
-                        @click="openImagePreview(sample, image)"
-                      />
-                      <v-btn
-                        v-if="imageUrls[image.filename]"
-                        size="x-small"
-                        variant="text"
-                        icon="mdi-download"
-                        :href="imageUrls[image.filename]"
-                        :download="image.filename.split('/').pop()"
-                        :aria-label="`下载图${image.index}`"
-                        title="下载图片"
-                      />
-                      </div>
-                    </figcaption>
-                  </figure>
-                </div>
-                <!-- 生成中按素材清单渲染占位网格，排版与生成完成后的图片网格一致 -->
-                <div
-                  v-else-if="
-                    imageLoading === sample.content_id && sample.assets?.length
-                  "
-                  class="content-image-grid content-image-grid--current"
-                >
-                  <figure
-                    v-for="(asset, assetIndex) in sample.assets.slice(0, 8)"
-                    :key="`demo-pending-${sample.content_id}-${assetIndex}`"
-                    class="content-image"
+                  </div>
+                  <v-btn
+                    size="small"
+                    variant="text"
+                    prepend-icon="mdi-arrow-down"
+                    @click="jumpToBatchContent(sample)"
+                    >查看完整内容与配图</v-btn
                   >
-                    <div
-                      class="content-image-loading content-image-loading--pending"
-                      :style="aspectStyle(channelAspect(sample.channel))"
-                    >
-                      <v-progress-circular
-                        indeterminate
-                        size="22"
-                        width="2"
-                        color="secondary"
-                      />
-                      <span>图{{ assetIndex + 1 }} 生成中…</span>
-                    </div>
-                    <figcaption>
-                      <span class="content-image-caption" :title="asset">
-                        图{{ assetIndex + 1 }}（{{
-                          channelAspect(sample.channel)
-                        }}）：{{ asset }}
-                      </span>
-                    </figcaption>
-                  </figure>
-                </div>
-                <v-btn
-                  v-else-if="sample.assets?.length"
-                  size="x-small"
-                  variant="tonal"
-                  color="secondary"
-                  prepend-icon="mdi-image-multiple"
-                  :disabled="
-                    !canRegenerateContentImages ||
-                    batchGenerating ||
-                    Boolean(imageLoading)
-                  "
-                  :loading="imageLoading === sample.content_id"
-                  @click="generateContentImages(sample)"
-                  >按素材清单生成配图（{{
-                    channelAspect(sample.channel)
-                  }}，约 30–45 秒）</v-btn
-                >
-              </div>
+                </li>
+              </ol>
             </template>
 
             <h4 class="batch-section-title">
               <span class="batch-section-no">{{
-                batchSampleContents.length ? "6.2.1" : "6.2"
+                `${displayStepNo(9)}.${batchSampleContents.length ? "2.1" : "2"}`
               }}</span>
               分平台内容（{{ batchContentGroups.length }} 个平台 ·
               {{ batchFullContents.length }} 条）
@@ -3937,13 +3805,14 @@
               <div
                 v-for="(sample, index) in group.items"
                 :key="sample.content_id"
+                :id="batchContentAnchor(sample.content_id)"
                 class="batch-sample"
               >
                 <h5>
-                  {{ index + 1 }}. {{ sample.title || sample.channel }}（{{
-                    sample.content_type
-                  }}
-                  · {{ sample.length_spec }}）
+                  {{ index + 1 }}. {{ sample.title || batchContentChannel(sample) }}
+                  <template v-if="sample.content_type || sample.length_spec">（{{
+                    [sample.content_type, sample.length_spec].filter(Boolean).join(" · ")
+                  }}）</template>
                 </h5>
                 <v-chip
                   v-if="sample.sample_no"
@@ -3951,8 +3820,7 @@
                   color="primary"
                   variant="flat"
                   class="mr-1"
-                  >示范{{ sample.sample_no
-                  }}{{ sample.scene_no ? `·${sample.scene_no}` : "" }}</v-chip
+                  >示范{{ sample.sample_no }}</v-chip
                 >
                 <v-chip
                   v-if="sample.compliance_label"
@@ -3977,6 +3845,47 @@
                   class="ml-1"
                   >卖点 {{ sample.claim_nos.join("/") }}</v-chip
                 >
+                <v-chip
+                  v-if="sample.scene_no"
+                  size="x-small"
+                  variant="tonal"
+                  class="ml-1"
+                  >历史内容 · {{ sample.scene_no }}</v-chip
+                >
+                <v-chip
+                  v-for="sceneRef in sample.scene_ref_details || []"
+                  :key="`${sample.content_id}-${sceneRef.scene_id}`"
+                  size="x-small"
+                  variant="tonal"
+                  color="secondary"
+                  class="ml-1"
+                  @click="jumpToScene(sceneRef.scene_id)"
+                >{{ sceneRef.scene_no || "场景" }} · {{ sceneRef.scene_title || "回溯场景" }}</v-chip>
+                <v-btn
+                  size="x-small"
+                  variant="text"
+                  @click="scrollToAnchor(contentAnchor(sample.content_id))"
+                  >查看正文与合规</v-btn
+                >
+                <blockquote v-if="sample.sample_no && (sample.body || sample.content)" class="batch-demo-body">
+                  <template
+                    v-for="(block, blockIndex) in demoBlocks(sample.body || sample.content || '')"
+                    :key="`${sample.content_id}-b${blockIndex}`"
+                  >
+                    <ul v-if="block.type === 'ul'">
+                      <li v-for="(line, lineIndex) in block.lines" :key="lineIndex">
+                        <template v-for="(part, partIndex) in boldParts(line)" :key="partIndex">
+                          <b v-if="part.bold">{{ part.text }}</b><template v-else>{{ part.text }}</template>
+                        </template>
+                      </li>
+                    </ul>
+                    <p v-else>
+                      <template v-for="(line, lineIndex) in block.lines" :key="lineIndex">
+                        <br v-if="lineIndex" /><template v-for="(part, partIndex) in boldParts(line)" :key="partIndex"><b v-if="part.bold">{{ part.text }}</b><template v-else>{{ part.text }}</template></template>
+                      </template>
+                    </p>
+                  </template>
+                </blockquote>
                 <ul>
                   <li v-if="sample.quality_issues?.length" class="text-warning">
                     调性/结构提示：{{ sample.quality_issues.join("；") }}
@@ -4007,7 +3916,8 @@
                       >（{{ sample.publish_time.reason }}）</template
                     >
                   </li>
-                  <li v-if="sample.assets?.length">
+                  <li v-if="sample.assets?.length || sample.images?.length">
+                    <template v-if="sample.assets?.length">
                     配图/视频素材清单（{{ sample.assets.length }}
                     条，与正文一一对应生成 {{ sample.assets.length }} 张成图）：
                     <ol>
@@ -4063,6 +3973,7 @@
                           : "生成当前内容配图"
                       }}</v-btn
                     >
+                    </template>
                     <div
                       v-if="sample.image_errors?.length"
                       class="text-warning"
@@ -4072,6 +3983,7 @@
                     <!-- 点击「生成当前内容配图」后立即按素材清单渲染占位网格，排版与生成完成后的图片网格一致 -->
                     <div
                       v-if="
+                        sample.assets?.length &&
                         imageLoading === sample.content_id &&
                         !sample.images?.length
                       "
@@ -4199,7 +4111,7 @@
 
             <template v-if="contentBatch.comment_replies.length">
               <h4>
-                6.3 评论区预埋话术（{{
+                {{ displayStepNo(9) }}.3 评论区预埋话术（{{
                   contentBatch.comment_replies.length
                 }}条标准回复）
               </h4>
@@ -4286,7 +4198,7 @@
                   <v-chip size="small" color="primary" variant="tonal">{{
                     content.channel || content.platform
                   }}</v-chip
-                  ><strong>{{ content.title || "内容草稿" }}</strong>
+                  ><strong><template v-if="content.scene_no">历史内容 · </template>{{ content.title || "内容草稿" }}</strong>
                 </div>
                 <small>引用 {{ content.claim_ids.length }} 个 Claim</small>
                 <v-chip
@@ -4846,8 +4758,8 @@
               <div>
                 <b>确认跨度</b>
                 <template v-if="auditChainDuration"
-                  >{{ auditChainDuration.text }}（七步业务确认的首末时间跨度，非 AI 执行时间；按
-                  {{ auditChainDuration.steps }} 个已确认节点统计）</template
+                  >{{ auditChainDuration.text }}（业务确认的首末时间跨度，按
+                  {{ auditChainDuration.steps }} 个现行确认节点统计）</template
                 >
                 <template v-else
                   >{{ finalRecord.duration_minutes }} 分钟</template
@@ -4875,7 +4787,7 @@
                   起</template
                 >
               </div>
-              <div><b>审计链归档</b>{{ auditChain.length }} 环已归档</div>
+              <div><b>审计链归档</b>{{ activeAuditChain.length }} 个现行节点已归档</div>
             </div>
             <div v-else class="final-sign-form">
               <v-alert
@@ -5021,7 +4933,7 @@
 
           <section v-if="auditChain.length" class="compliance-section">
             <header>
-              <h4>7.1 七步确认留痕表（本报告审计链）</h4>
+              <h4>7.1 确认留痕表（含历史记录）</h4>
             </header>
             <div class="audit-chain-table">
               <table>
@@ -5042,7 +4954,7 @@
                   <tr
                     v-for="row in auditChain"
                     :key="row.step"
-                    :class="{ gap: row.step < 7 && row.status !== 'confirmed' }"
+                    :class="{ gap: !row.removed && row.step < 7 && row.status !== 'confirmed' }"
                   >
                     <td>{{ row.step_label }}</td>
                     <td>{{ row.output }}</td>
@@ -5052,8 +4964,8 @@
                       <v-chip
                         size="x-small"
                         variant="tonal"
-                        :color="row.status === 'confirmed' ? 'success' : 'grey'"
-                        >{{ row.status_text }}</v-chip
+                        :color="!row.removed && row.status === 'confirmed' ? 'success' : 'grey'"
+                        >{{ row.removed ? "历史记录（已移除）" : row.status_text }}</v-chip
                       >
                     </td>
                     <td>
@@ -5188,52 +5100,6 @@
           </v-card-actions>
         </v-card>
       </v-dialog>
-
-      <v-expansion-panels class="source-audit-panels" multiple>
-        <v-expansion-panel value="source">
-          <v-expansion-panel-title>识别原文与页码</v-expansion-panel-title>
-          <v-expansion-panel-text
-            ><div class="ocr-pages">
-              <article v-for="page in project.pages" :key="page.page_no">
-                <header>
-                  <strong>第 {{ page.page_no }} 页</strong
-                  ><v-chip size="x-small" variant="tonal"
-                    >OCR {{ Math.round(page.confidence * 100) }}%</v-chip
-                  >
-                </header>
-                <pre>{{ page.text }}</pre>
-              </article>
-            </div></v-expansion-panel-text
-          >
-        </v-expansion-panel>
-        <v-expansion-panel value="audit">
-          <v-expansion-panel-title>审计记录与版本</v-expansion-panel-title>
-          <v-expansion-panel-text
-            ><div class="audit-list">
-              <div
-                v-for="(event, index) in project.audit_events"
-                :key="index"
-                class="audit-item"
-              >
-                <span><v-icon icon="mdi-check" size="16" /></span>
-                <div>
-                  <strong>{{ auditAction(String(event.action || "")) }}</strong>
-                  <p>
-                    {{ event.operator }} ·
-                    {{ formatDateTime(event.time) }}
-                    <template v-if="formatDuration(event.duration_ms)">
-                      · 耗时：{{ formatDuration(event.duration_ms) }}
-                    </template>
-                  </p>
-                  <small v-if="event.comment">{{
-                    maskModelLabel(event.comment)
-                  }}</small>
-                </div>
-              </div>
-            </div></v-expansion-panel-text
-          >
-        </v-expansion-panel>
-      </v-expansion-panels>
 
       <div v-if="false" class="workflow-controls">
         <div>
@@ -5560,6 +5426,7 @@ defineOptions({ name: "PharmaTranslatorPage" });
 import {
   computed,
   nextTick,
+  onActivated,
   onBeforeUnmount,
   onMounted,
   ref,
@@ -5587,7 +5454,7 @@ import {
   type PharmaLiteratureRedline,
   type PharmaProject,
   type PharmaProjectSummary,
-  type PharmaScene,
+  type PharmaSceneCandidate,
   type PharmaWorkflowAction,
   type LiteratureTier,
   type AuditChainRow,
@@ -5596,69 +5463,94 @@ import {
   type SkuReuseStatus,
 } from "@/api/pharmaTranslator";
 import { knowledgeApi } from "@/api/v1";
+import { displaySource, prepareGapSelection, scanNotices } from "@/utils/competitorSource";
+import CompetitorSourceDialog from "@/components/pharma/CompetitorSourceDialog.vue";
 import { copyToClipboard } from "@/utils/clipboard";
+import {
+  contentWithFootnotes,
+  formatClaimsWithFootnotes,
+  groupLiteratureClaims,
+  leafletFootnotes,
+  mergePageLabels,
+} from "@/utils/pharmaLiterature";
 import customerServiceQr from "@/assets/customer-service-qr.png";
 import MarkdownIt from "markdown-it";
 import DOMPurify from "dompurify";
 
 const workflowSteps = [
   {
+    step: 1,
     title: "品名与说明书",
     subtitle: "OCR / 字段确认",
     description: "核对 8 项关键字段及原文证据，确认后冻结产品档案版本。",
   },
   {
+    step: 2,
     title: "多维拆解",
     subtitle: "事实 / 安全约束",
     description: "核对成分、功效、人群、批号多维候选及独立安全约束。",
     hidden: true,
   },
   {
+    step: 3,
     title: "文献验证",
     subtitle: "卖点 / 三色证据",
     description:
-      "上传企业文献或选择本地知识库，完成卖点—文献双向验证；无证据卖点不进入内容生成。",
+      "结合企业文献、说明书、本地知识库和公开文献验证卖点。",
   },
   {
+    step: 4,
     title: "竞品扫描",
     subtitle: "真实采集 / 缺口地图",
     description:
       "实时采集小红书/抖音/电商/知乎竞品内容，由已配置的生成模型分析内容缺口与机会优先级，市场部+运营选定 P0/P1 蓝海切口。",
   },
   {
+    step: 5,
     title: "场景生成",
-    subtitle: "场景翻译引擎",
+    subtitle: "真实评论 / 情境痛点",
     description:
-      "由已验证卖点翻译生成场景候选，勾选 1—5 个重点场景并标注强打/弱打/删除。",
+      "基于竞品缺口、品类热度、信任锚和真实评论生成不重复的场景候选，目标为 8—12 个，每个重点场景附 6 条可追溯原话，样本不足时提示补采。",
   },
   {
+    step: 6,
     title: "合规过滤",
     subtitle: "三级规则 / 存量处置",
     description:
       "对竞品样本与品牌存量内容执行中睿三级过滤，合规部逐条复核、确认存量处置清单与广审排期。",
   },
   {
+    step: 7,
     title: "搜索词与优先级",
     subtitle: "来源 / 评分",
     description: "确认关键词来源、观测时间和可解释优先级，不伪装真实热度。",
     hidden: true,
   },
   {
+    step: 8,
     title: "医学确认",
     subtitle: "Claim / 证据等级",
     description: "逐条确认卖点和证据等级；无证据卖点不能进入内容生成。",
     hidden: true,
   },
   {
+    step: 9,
     title: "内容与审批",
     subtitle: "合规 / 终审 / 导出",
-    description: "分平台生成、确定性合规扫描、市场与合规确认、品牌终审。",
+    description: "基于已确认卖点、竞品分析与现有渠道生成内容，完成合规复核与品牌终审。",
   },
 ];
-// 第 2/7/8 步已从流程移除（后端自动通过），内部步骤编号保持不变
-const visibleWorkflowSteps = workflowSteps
-  .map((step, index) => ({ ...step, step: index + 1 }))
-  .filter((step) => !step.hidden);
+// 保留后端步骤编号，页面仅展示当前流程中的步骤。
+const visibleWorkflowSteps = workflowSteps.filter((step) => !step.hidden);
+function visibleStepAtOrAfter(step: number) {
+  return visibleWorkflowSteps.find((item) => item.step >= step)?.step || 9;
+}
+const previousStep = computed(() =>
+  [...visibleWorkflowSteps].reverse().find((step) => step.step < activeStep.value)?.step,
+);
+const nextStep = computed(() =>
+  visibleWorkflowSteps.find((step) => step.step > activeStep.value)?.step,
+);
 function displayStepNo(step: number) {
   const index = visibleWorkflowSteps.findIndex((item) => item.step >= step);
   return index === -1 ? visibleWorkflowSteps.length : index + 1;
@@ -5712,7 +5604,35 @@ let projectContext = 0;
 function resetProjectContext() {
   projectContext += 1;
   actionLoading.value = false;
+  analyzing.value = false;
+  channelsAnalyzing.value = false;
+  literatureUploading.value = false;
+  literatureMatching.value = false;
+  competitorScanning.value = false;
+  competitorAnalyzing.value = false;
+  competitorAutoRunning.value = false;
+  sceneGenerating.value = false;
+  // Keep this reset function usable by the lightweight stability harness,
+  // which evaluates it without the rest of the setup bindings.
+  if (typeof sceneReviewerName !== "undefined") sceneReviewerName.value = "";
+  if (typeof sceneReviewerRole !== "undefined") sceneReviewerRole.value = "品牌经理";
+  if (typeof sceneReviewChecks !== "undefined") sceneReviewChecks.value = [];
+  if (typeof sceneReviewComment !== "undefined") sceneReviewComment.value = "";
+  if (typeof sceneReworkReason !== "undefined") sceneReworkReason.value = "";
+  batchGenerating.value = false;
+  topicsSaving.value = false;
+  imageLoading.value = "";
+  allImagesLoading.value = false;
+  complianceReviewing.value = false;
+  ticketSubmitting.value = false;
+  filterRunning.value = false;
+  reviewProgress.value = null;
+  reviewProgressVersion += 1;
+  clearInterval(reviewTimer);
   return projectContext;
+}
+function isCurrentProject(projectId: string, context: number) {
+  return context === projectContext && project.value?.project_id === projectId;
 }
 const exporting = ref(false);
 const loadingHistory = ref(false);
@@ -5787,6 +5707,8 @@ const snackbar = ref({ show: false, message: "", color: "success" });
 
 const literatureDocKindOptions = [
   { value: "pharmacopoeia", title: "药典/国家标准" },
+  { value: "cnki", title: "知网（CNKI）" },
+  { value: "wanfang", title: "万方" },
   { value: "clinical", title: "临床研究/RCT/Meta" },
   { value: "testing", title: "原料/第三方检测报告" },
   { value: "patent", title: "专利/批文/官方公示" },
@@ -5800,16 +5722,9 @@ const literatureUploading = ref(false);
 const literatureMatching = ref(false);
 const literatureTier = ref<LiteratureTier>("light");
 const literatureTierOptions = [
-  { value: "light", title: "轻量档：上传文献 + 段落索引 + 关键词匹配" },
-  { value: "standard", title: "标准档：加接 PubMed 公开文献自动补证" },
-  { value: "deep", title: "深度档：标准档 + 成分-靶点-适应症三元组推理" },
+  { value: "light", title: "轻量档：企业文献 + 说明书 + 本地知识库" },
+  { value: "standard", title: "标准档：轻量档 + PubMed 公开文献补证" },
 ];
-const evidenceLevelOptions = [
-  { value: "strong", title: "🟢 强证据" },
-  { value: "weak", title: "🟡 弱证据" },
-  { value: "none", title: "🔴 无证据" },
-];
-// 人工调整证据等级：仅在提交确认时随卖点一起提交，后端校验理由与引用
 const literatureLevelDrafts = ref<
   Record<
     string,
@@ -5855,18 +5770,24 @@ const kbOptions = ref<Array<{ title: string; value: string }>>([]);
 const kbLoading = ref(false);
 const kbOptionsLoaded = ref(false);
 const competitorCaps = ref<CompetitorCapabilities | null>(null);
+const competitorCapsRefreshing = ref(false);
 const competitorMode = ref<CompetitorMode>("light");
 const competitorPlatforms = ref<CompetitorPlatform[]>([
   "douyin",
   "xiaohongshu",
+  "taobao",
+  "jd",
 ]);
 const competitorKeywords = ref("");
 const competitorBrands = ref("");
 const competitorUrls = ref("");
 const competitorPerKeyword = ref(20);
+const competitorSocialCount = ref(100);
+const competitorEcommerceCount = ref(10);
 const competitorAutoRun = ref(true);
 const competitorAutoRunning = ref(false);
-const competitorSupplementCompleted = ref(false);
+const competitorSupplementPrepared = ref(false);
+const competitorPlatformsEdited = ref(false);
 const competitorAutoAttempts = new Set<string>();
 const competitorScanning = ref(false);
 const competitorAnalyzing = ref(false);
@@ -5891,6 +5812,7 @@ const reviewProgressElapsed = computed(() => {
   );
 });
 let reviewTimer: number | undefined;
+let reviewProgressVersion = 0;
 const ticketSubmitting = ref(false);
 const customerServiceDialog = ref(false);
 const previewImage = ref({ show: false, contentId: "", index: 0 });
@@ -6076,7 +5998,7 @@ const canAnalyze = computed(
     !actionLoading.value,
 );
 const currentStep = computed(() =>
-  Math.min(9, Math.max(1, Number(project.value?.workflow?.current_step || 1))),
+  visibleStepAtOrAfter(Math.min(9, Math.max(1, Number(project.value?.workflow?.current_step || 1)))),
 );
 const workflowStatus = computed(() =>
   String(
@@ -6091,8 +6013,8 @@ const readOnly = computed(() => isTerminated.value || isApproved.value);
 const canRegenerateContentImages = computed(
   () => Boolean(project.value) && !isTerminated.value && currentStep.value === 9,
 );
-const currentStepMeta = computed(() => workflowSteps[currentStep.value - 1]);
-const activeStepMeta = computed(() => workflowSteps[activeStep.value - 1]);
+const currentStepMeta = computed(() => workflowSteps.find((step) => step.step === currentStep.value)!);
+const activeStepMeta = computed(() => workflowSteps.find((step) => step.step === activeStep.value)!);
 const workflowStateLabel = computed(() => {
   if (!project.value) return "上传 → 证据 → 审批";
   if (isTerminated.value) return "项目已终止";
@@ -6102,51 +6024,34 @@ const workflowStateLabel = computed(() => {
   );
 });
 const dimensions = computed(() => project.value?.dimensions || []);
-const scenes = computed(() => project.value?.scenes || []);
-const activeScenes = computed(() =>
-  scenes.value.filter((scene) => !scene.deleted),
-);
 const channelCategories = ["医院", "药店", "诊所", "药品零售商", "药品批发商"];
-function channelHit(
-  dimension: {
-    items: Array<{ text?: string; value?: string; status?: string }>;
-  },
-  category: string,
-) {
-  return dimension.items.some(
-    (item) =>
-      item.status !== "rejected" &&
-      (item.text || item.value || "").trim() === category,
-  );
-}
-function dimensionItemsOf(code: string) {
-  const dimension = dimensions.value.find(
-    (item) => dimensionKey(item) === code,
-  );
-  return (dimension?.items || [])
-    .filter((item) => item.status !== "rejected")
-    .map((item) => (item.text || item.value || "").trim())
-    .filter(Boolean);
-}
-// 现有渠道（Step 1 渠道资料分析）：命中类目高亮，证据含页码与原文片段
+// 说明书识别和补充上传均由后端合并到现有渠道维度。
 const channelFile = ref<File | null>(null);
 const channelsAnalyzing = ref(false);
 const channelsDimension = computed(() =>
   dimensions.value.find((item) => dimensionKey(item) === "channels"),
 );
-function channelHitForCategory(category: string) {
-  return channelsDimension.value
-    ? channelHit(channelsDimension.value, category)
-    : false;
-}
 const channelEvidenceItems = computed(() =>
   (channelsDimension.value?.items || []).filter(
     (item) =>
       item.status !== "rejected" && (item.text || item.value || "").trim(),
   ),
 );
+const identifiedChannels = computed(() =>
+  new Set(channelEvidenceItems.value.map((item) => (item.text || item.value || "").trim())),
+);
 async function analyzeChannels() {
-  if (!project.value || !channelFile.value || channelsAnalyzing.value) return;
+  if (
+    !project.value ||
+    !channelFile.value ||
+    channelsAnalyzing.value ||
+    actionLoading.value ||
+    openingProjectId.value ||
+    analyzing.value
+  )
+    return;
+  const projectId = project.value.project_id;
+  const context = projectContext;
   const file = channelFile.value;
   const extension = file.name.split(".").pop()?.toLowerCase() || "";
   if (!["jpg", "jpeg", "png", "pdf"].includes(extension)) {
@@ -6154,149 +6059,206 @@ async function analyzeChannels() {
     channelFile.value = null;
     return;
   }
+  const maxBytes = extension === "pdf" ? 200 * 1024 * 1024 : 20 * 1024 * 1024;
+  if (!file.size || file.size > maxBytes) {
+    notify(
+      !file.size
+        ? "上传文件为空"
+        : extension === "pdf"
+          ? "PDF 不得超过 200 MB"
+          : "图片不得超过 20 MB",
+      "warning",
+    );
+    channelFile.value = null;
+    return;
+  }
   channelsAnalyzing.value = true;
   try {
     const response = await pharmaTranslatorApi.analyzeChannels(
-      project.value.project_id,
+      projectId,
       file,
     );
+    if (!isCurrentProject(projectId, context)) return;
+    // 补充资料与档案草稿独立，保留上传期间修改的字段、勾选和备注。
+    const fields = project.value.fields;
+    const notes = userNotes.value;
     project.value = normalizeProject(response.data.data);
+    project.value.fields = fields;
+    userNotes.value = notes;
     channelFile.value = null;
-    const hits = channelEvidenceItems.value.length;
+    const hits = response.data.data.channel_analysis?.channels?.length || 0;
     notify(
       hits
-        ? `现有渠道分析完成：命中 ${hits} 类渠道`
-        : "渠道资料未命中五类渠道关键词，不做推断",
+        ? `补充资料中识别到 ${hits} 类渠道`
+        : "本次补充资料中未识别到明确的销售渠道",
       hits ? "success" : "info",
     );
   } catch (error) {
-    notify(extractError(error), "error");
+    if (isCurrentProject(projectId, context)) notify(extractError(error), "error");
   } finally {
-    channelsAnalyzing.value = false;
+    if (context === projectContext) channelsAnalyzing.value = false;
   }
 }
-const dimensionDrugName = computed(
-  () =>
-    dimensionItemsOf("brand_product")[0] ||
-    project.value?.product_name ||
-    "",
-);
-// OCR 原文常因多证据拼接出现整段重复，按句子/行去重（忽略空白差异），保留首次出现
-function dedupeSourceText(text: string) {
-  const seen = new Set<string>();
-  return (text || "")
-    .split(/(?<=。)|\n/)
-    .map((segment) => segment.trim())
-    .filter((segment) => {
-      const key = segment.replace(/\s+/g, "");
-      if (!key || seen.has(key)) return false;
-      seen.add(key);
-      return true;
-    })
-    .join("\n");
-}
-const dimensionSourceText = computed(() => {
-  const dimension = dimensions.value.find(
-    (item) => dimensionKey(item) === "efficacy",
-  );
-  const item = (dimension?.items || []).find((entry) => entry.source_text);
-  const text = item?.source_text || dimensionItemsOf("efficacy").join("；");
-  return dedupeSourceText(text);
-});
-const dimensionFlowHeadline = computed(
-  () => dimensionItemsOf("efficacy")[0]?.slice(0, 12) || "说明书功能主治",
-);
-const dimensionFlowRows = computed(() =>
-  ["efficacy", "audience", "channels", "brand_product"].map((code) => ({
-    code,
-    label: dimensionLabel({ dimension_code: code, items: [] }),
-    text: dimensionItemsOf(code).slice(0, 3).join("、"),
-  })),
-);
 const competitor = computed(() => project.value?.competitor || null);
-const scenePriorityMatrix = computed(() => {
-  const gaps = competitor.value?.analysis?.gap_map || [];
-  const rows = activeScenes.value.map((scene) => {
-    const signals =
-      (scene.search_keywords?.length || 0) +
-      (scene.user_voices?.length || 0) * 2;
-    const market = signals >= 7 ? 3 : signals >= 4 ? 2 : 1;
-    const coverage = scene.evidence_coverage || 0;
-    const doability = coverage >= 0.8 ? 3 : coverage >= 0.5 ? 2 : 1;
-    const gap = gaps.find((item) => item.our_scene_no === scene.scene_no);
-    const score =
-      market +
-      doability +
-      (scene.priority === "strong" ? 2 : scene.priority === "weak" ? -1 : 0);
-    return {
-      scene_id: scene.scene_id,
-      scene_no: scene.scene_no || "",
-      name: scene.name,
-      market,
-      doability,
-      score,
-      fixed: gap?.priority || "",
-      priority: "" as "P0" | "P1" | "P2" | "",
-    };
-  });
-  const ranked = [...rows].sort((a, b) => b.score - a.score);
-  ranked.forEach((row, index) => {
-    row.priority =
-      (row.fixed as "P0" | "P1") ||
-      (index < Math.max(1, Math.ceil(ranked.length / 3))
-        ? "P0"
-        : index < Math.ceil((ranked.length * 2) / 3)
-        ? "P1"
-        : "P2");
-  });
-  return ranked;
-});
-const DEFAULT_SELECTED_SCENES = 3;
-const MAX_SELECTED_SCENES = 6;
-const initializedSceneSelection = new Set<string>();
-watch(
-  () => ({
-    projectId: project.value?.project_id || "",
-    step: currentStep.value,
-    sceneIds: scenePriorityMatrix.value.map((row) => row.scene_id).join(","),
-  }),
-  ({ projectId, step, sceneIds }) => {
-    if (
-      !projectId ||
-      step !== 4 ||
-      !sceneIds ||
-      initializedSceneSelection.has(projectId)
-    )
-      return;
-    const recommendedIds = new Set(
-      scenePriorityMatrix.value
-        .slice(0, DEFAULT_SELECTED_SCENES)
-        .map((row) => row.scene_id),
-    );
-    scenes.value.forEach((scene) => {
-      scene.selected = !scene.deleted && recommendedIds.has(scene.scene_id);
-    });
-    initializedSceneSelection.add(projectId);
-  },
-  { immediate: true },
+const sceneCandidates = computed<PharmaSceneCandidate[]>(
+  () => project.value?.scenes || [],
 );
-function sceneRecommendationPriority(sceneId: string) {
-  return (
-    scenePriorityMatrix.value.find((row) => row.scene_id === sceneId)?.priority ||
-    ""
-  );
-}
-function starText(level: number) {
-  return "★".repeat(level) + "☆".repeat(Math.max(0, 3 - level));
-}
-function levelText(level: number) {
-  return ["", "低", "中", "高"][level] || "";
-}
+const sceneGenerating = ref(false);
+const scenePrerequisites = computed(() => project.value?.scene_prerequisites || {
+  profile_ready: false,
+  competitor_ready: false,
+  ready: false,
+  reason: "请先执行品名与说明书分析，再完成竞品扫描和分析",
+});
+const sceneAutoAttempts = new Set<string>();
+const MIN_SELECTED_SCENES = 3;
+const MAX_SELECTED_SCENES = 5;
+const SCENE_REVIEWER_ROLES = ["市场部", "品牌经理"];
+const SCENE_REWORK_REASONS = [
+  { title: "场景过于书面化", value: "scene_too_formal" },
+  { title: "人群画像偏离", value: "audience_mismatch" },
+  { title: "用户原话不真实", value: "user_quote_unrealistic" },
+  { title: "关联了无证据卖点", value: "unverified_claim_link" },
+  { title: "其他场景问题", value: "other" },
+];
+const SCENE_REVIEW_CHECKS = [
+  { value: "user_language", label: "场景贴近真实用户语境" },
+  { value: "audience", label: "人群画像与已验证人群卖点一致" },
+  { value: "pain", label: "内心独白准确击中核心痛点" },
+  { value: "evidence", label: "关联卖点仅包含强证据或弱证据" },
+];
+const sceneReviewerName = ref("");
+const sceneReviewerRole = ref("品牌经理");
+const sceneReviewChecks = ref<string[]>([]);
+const sceneReviewComment = ref("");
+const sceneReworkReason = ref("");
+const sceneReviewSignerReady = computed(
+  () =>
+    Boolean(sceneReviewerName.value.trim()) &&
+    SCENE_REVIEW_CHECKS.every((check) => sceneReviewChecks.value.includes(check.value)),
+);
+const dimensionItems = (code: string) => {
+  const dimension = dimensions.value.find((item) => dimensionKey(item) === code);
+  return (dimension?.items || [])
+    .filter((item) => item.status !== "rejected" && (code !== "channels" || item.confirmed === true))
+    .map((item) => String(item.text || item.value || "").trim())
+    .filter(Boolean);
+};
+const dimensionSourceText = computed(() => {
+  const dimension = dimensions.value.find((item) => dimensionKey(item) === "efficacy");
+  const indications = project.value?.fields?.find((field) => field.field_code === "indications");
+  return String(indications?.value || dimension?.items?.find((item) => item.source_text)?.source_text || dimensionItems("efficacy").join("、"));
+});
+const sceneFeedbackSampleCount = computed(() => {
+  const samples = [
+    ...(project.value?.competitor?.items || [])
+      .filter((item) => ["comment", "review"].includes(item.kind))
+      .map((item) => item.text),
+    ...(project.value?.user_voices_pool || []).map((voice) => voice.text),
+  ];
+  return new Set(samples.map((text) => String(text || "").normalize("NFKC").toLocaleLowerCase().replace(/[\s\p{P}\p{S}]+/gu, "")).filter(Boolean)).size;
+});
+const dimensionFlowRows = computed(() =>
+  [
+    ["efficacy", "主治功能"],
+    ["audience", "适用人群"],
+    ["channels", "现有渠道"],
+    ["brand_product", "品牌和产品"],
+  ].map(([code, label]) => {
+    const reviewedClaims = (project.value?.claims || [])
+      .filter((claim) => claim.claim_type === code
+        && ["strong", "weak"].includes(claim.evidence_level)
+        && (claim.accepted === true || claim.literature_confirmed === true || claim.medical_confirmed === true)
+        && !["blocked", "rejected"].includes(claim.status || "")
+        && (code !== "audience" || (!/禁忌|禁用|慎用|不宜|不适|尚不明确|尚无|缺乏/.test(claim.text || "")
+          && !["contraindications", "precautions", "adverse_reactions"].includes(claim.source_field || ""))))
+      .map((claim) => claim.allowed_expression || claim.text)
+      .filter(Boolean);
+    const dimensionText = dimensionItems(code).slice(0, 3).join("、");
+    const text = ["efficacy", "audience"].includes(code)
+      ? reviewedClaims.slice(0, 3).join("、") || "暂无已验证卖点"
+      : dimensionText || (code === "brand_product" ? project.value?.product_name : code === "channels" ? "品名与说明书未提供已核实渠道" : "");
+    return { code, label, text };
+  }),
+);
+const sceneTranslationCards = computed(() => {
+  const orderedScenes = [
+    ...sceneCandidates.value.filter((scene) => scene.selected),
+    ...sceneCandidates.value.filter((scene) => !scene.selected),
+  ];
+  const sceneIds = new Set<string>();
+  const sceneTitles = new Set<string>();
+  const quoteTexts = new Set<string>();
+  const quoteIds = new Set<string>();
+  const normalize = (value: string) => value.normalize("NFKC").toLocaleLowerCase().replace(/[\s\p{P}\p{S}]+/gu, "");
+  const cards = [];
+  for (const scene of orderedScenes) {
+    const title = String(scene.title || scene.name || scene.target_audience || "待完善的场景").trim();
+    const titleKey = normalize(title);
+    if (!scene.scene_id || sceneIds.has(scene.scene_id) || sceneTitles.has(titleKey)) continue;
+    sceneIds.add(scene.scene_id);
+    sceneTitles.add(titleKey);
+    const voice = (scene.user_voices || []).find((item) => {
+      const text = normalize(String(item.quote || item.text || ""));
+      return item.relation === "direct" && item.item_id && text && !quoteIds.has(item.item_id) && !quoteTexts.has(text);
+    });
+    if (voice) {
+      quoteIds.add(voice.item_id!);
+      quoteTexts.add(normalize(String(voice.quote || voice.text || "")));
+    }
+    cards.push({
+      sceneId: scene.scene_id,
+      sceneNo: scene.scene_no || `S${String(sceneCandidates.value.indexOf(scene) + 1).padStart(2, "0")}`,
+      code: `TA${String(cards.length + 1).padStart(2, "0")}`,
+      title,
+      audience: scene.target_audience || "目标人群待复核",
+      voice,
+      search: [...new Set((scene.search_keywords || []).map((word) => word.trim()).filter(Boolean))].join(" / "),
+      hook: String(scene.content_hook || "").trim(),
+    });
+    if (cards.length === 3) break;
+  }
+  return cards;
+});
 function priorityTierText(priority: string) {
-  return (
-    ({ P0: "首打", P1: "重点", P2: "差异化" } as Record<string, string>)[
-      priority
-    ] || ""
+  return ({ P0: "首打", P1: "重点", P2: "差异化" } as Record<string, string>)[priority] || "";
+}
+function sceneLifeContext(scene: PharmaSceneCandidate) {
+  const elements = scene.scene_elements || {};
+  return [elements.time || scene.time_of_day, elements.location || scene.location, elements.trigger || scene.trigger]
+    .filter(Boolean)
+    .join(" · ") || "具体生活情境待补充";
+}
+function sceneGapText(scene: PharmaSceneCandidate) {
+  if (typeof scene.competitor_gap === "string") return scene.competitor_gap;
+  const gap = scene.competitor_gap || {};
+  return [gap.summary, gap.competitor_reality, gap.entry_angle].filter(Boolean).join("。") || "竞品在该情境下的回应不足，需结合原始样本复核。";
+}
+function sceneVoiceCount(scene: PharmaSceneCandidate) {
+  const ids = new Set<string>();
+  const texts = new Set<string>();
+  for (const voice of scene.user_voices || []) {
+    const text = String(voice.quote || voice.text || "").normalize("NFKC").toLocaleLowerCase().replace(/[\s\p{P}\p{S}]+/gu, "");
+    if (voice.item_id && text && !ids.has(voice.item_id) && !texts.has(text)) {
+      ids.add(voice.item_id);
+      texts.add(text);
+    }
+  }
+  return Math.min(ids.size, texts.size);
+}
+function sceneReadinessText(scene: PharmaSceneCandidate) {
+  return ({ high: "★★★ 高", medium: "★★☆ 中", low: "★☆☆ 待补样本" } as Record<string, string>)[scene.priority_metrics?.content_readiness || ""] || "待复核";
+}
+function safeCompetitorUrl(value?: string) {
+  if (!value) return undefined;
+  try {
+    const url = new URL(value);
+    return ["https:", "http:"].includes(url.protocol) ? url.href : undefined;
+  } catch { return undefined; }
+}
+function verifiedSceneClaims(scene: PharmaSceneCandidate) {
+  return (scene.linked_claims || []).filter((claim) =>
+    claim.evidence_level === "strong" || claim.evidence_level === "weak",
   );
 }
 const claims = computed(() => project.value?.claims || []);
@@ -6304,9 +6266,12 @@ const contents = computed(() => project.value?.contents || []);
 const auditChain = computed<AuditChainRow[]>(
   () => project.value?.audit_chain || [],
 );
+const activeAuditChain = computed(() =>
+  auditChain.value.filter((row) => !row.removed),
+);
 function auditChainStepDuration(row: AuditChainRow) {
-  if (!row.confirmed_at) return "—";
-  const confirmedRows = auditChain.value
+  if (row.removed || !row.confirmed_at) return "—";
+  const confirmedRows = activeAuditChain.value
     .filter((candidate) => candidate.confirmed_at)
     .sort((a, b) => a.step - b.step);
   const rowIndex = confirmedRows.findIndex((candidate) => candidate.step === row.step);
@@ -6317,7 +6282,7 @@ function auditChainStepDuration(row: AuditChainRow) {
   return Number.isFinite(duration) && duration >= 0 ? formatDuration(duration) : "—";
 }
 const auditChainDuration = computed(() => {
-  const times = auditChain.value
+  const times = activeAuditChain.value
     .map((row) => (row.confirmed_at ? new Date(row.confirmed_at).getTime() : NaN))
     .filter((t) => !Number.isNaN(t));
   if (times.length < 2) return null;
@@ -6334,7 +6299,7 @@ const auditChainDuration = computed(() => {
   };
 });
 const auditChainGaps = computed(() =>
-  auditChain.value
+  activeAuditChain.value
     .filter((row) => row.step < 7 && row.status !== "confirmed")
     .map((row) => row.step_label),
 );
@@ -6353,7 +6318,7 @@ const finalRecord = computed(
     )?.record || null,
 );
 const exportChecklist = computed(() => {
-  const chain = auditChain.value;
+  const chain = activeAuditChain.value;
   const done = (step: number) =>
     chain.find((row) => row.step === step)?.status === "confirmed";
   return [
@@ -6380,14 +6345,8 @@ const selectedKeywordCount = computed(
     project.value?.keywords.filter((keyword) => keyword.selected).length || 0,
 );
 const selectedSceneCount = computed(
-  () => scenes.value.filter((scene) => scene.selected).length,
+  () => sceneCandidates.value.filter((scene) => scene.selected).length,
 );
-function onSceneCheckboxChange(value: boolean | null) {
-  if (!value || readOnly.value || currentStep.value !== 5) return;
-  if (selectedSceneCount.value === MAX_SELECTED_SCENES) {
-    notify(`最多选择 ${MAX_SELECTED_SCENES} 个重点场景`, "info");
-  }
-}
 const confirmedClaimCount = computed(
   () =>
     claims.value.filter(
@@ -6445,10 +6404,16 @@ const literature = computed(
     },
 );
 const literatureDocuments = computed(() => literature.value.documents || []);
-// 开始匹配后锁定企业文献与知识库来源，保证匹配结果可追溯
 const literatureSourcesLocked = computed(
-  () => literatureMatching.value || literatureMatched.value,
+  () => literatureMatching.value || literatureUploading.value || actionLoading.value ||
+    readOnly.value || currentStep.value !== 3 || Boolean(project.value?.literature_signoff),
 );
+const literatureKbChanged = computed(() => {
+  if (!literature.value.matched_at || currentStep.value !== 3 || readOnly.value) return false;
+  const saved = new Set(literature.value.kb_ids || []);
+  return saved.size !== selectedKbIds.value.length ||
+    selectedKbIds.value.some((id) => !saved.has(id));
+});
 const evidenceSortRank: Record<string, number> = {
   strong: 0,
   weak: 1,
@@ -6459,158 +6424,109 @@ const literatureClaims = computed(() =>
     (a, b) =>
       (evidenceSortRank[a.evidence_level] ?? 2) -
         (evidenceSortRank[b.evidence_level] ?? 2) ||
-      a.claim_no.localeCompare(b.claim_no),
+      a.claim_no.localeCompare(b.claim_no, undefined, { numeric: true }),
   ),
 );
-// 🔴 无证据卖点不在汇总表/逐条卡片/三联卡展示，仅保留在「不可用卖点库」
+// 无证据和已签字排除的卖点不展示，也不能复制。
 const visibleLiteratureClaims = computed(() =>
-  literatureClaims.value.filter((claim) => claim.evidence_level !== "none"),
+  literatureClaims.value.filter((claim) =>
+    claim.evidence_level !== "none" && (!project.value?.literature_signoff || claim.accepted),
+  ),
 );
 // 卖点抽取自说明书原文（无外部文献时按 🟡 弱证据处理，可用但需弱化表述）
 function claimFromLeaflet(claim: PharmaLiteratureClaim) {
+  if (claim.source_channel && claim.source_channel !== "leaflet") return false;
   if (
     /特效|根治|治愈|神药|无副作用|零副作用|百分之百|100%|最[好佳强快]|第一|保证/.test(
       claim.text || "",
     )
   )
     return false;
-  return Boolean(
-    String(claim.source_text || "").trim() ||
-      String(claim.source_label || "").trim() ||
-      claim.page_no,
-  );
+  return Boolean(String(claim.source_text || "").trim());
 }
 function claimHasEvidence(claim: PharmaLiteratureClaim) {
-  return Boolean(claim.citations?.length) || claimFromLeaflet(claim);
+  return Boolean(claim.citations?.some((cite) => !cite.context_only && cite.excerpt?.trim())) || claimFromLeaflet(claim);
 }
-const unusableClaims = computed(() => project.value?.unusable_claims || []);
+function safeCitationUrl(url?: string) {
+  return Boolean(url && /^https?:\/\/[^\s/]+\//i.test(url));
+}
+const legacyLeafletNotes = computed(() => project.value ? leafletFootnotes(project.value) : null);
+function literatureCitations(claim: PharmaLiteratureClaim) {
+  return claim.citations?.length ? claim.citations : legacyLeafletNotes.value?.get(claim.claim_id) || [];
+}
 const citationChannelGroups = [
   { key: "uploaded", title: "企业文献", required: false },
   { key: "knowledge_base", title: "本地知识库", required: false },
   { key: "leaflet", title: "说明书", required: false },
-  { key: "pubmed", title: "外部文献", required: false },
+  { key: "pubmed", title: "PubMed", required: false },
 ] as const;
 function citationLabel(citation: PharmaLiteratureClaim["citations"][number]) {
-  return citation.page_no
-    ? `${citation.source_label} P${citation.page_no}`
+  const pages = citation.pages?.length ? citation.pages : [citation.page_no].filter(Boolean);
+  return pages.length
+    ? citation.source_label + " P" + [...pages].sort((a, b) => Number(a) - Number(b)).join("/P")
     : citation.source_label;
 }
 function claimSourceSummary(claim: PharmaLiteratureClaim) {
   return citationChannelGroups
     .map((group) => {
-      const labels = mergePageLabels(
-        (claim.citations || [])
-          .filter((item) => item.source_channel === group.key)
+      const coverage = claim.source_coverage?.[group.key as "uploaded" | "knowledge_base"];
+      const labels = mergePageLabels([
+        ...(coverage?.labels || []),
+        ...literatureCitations(claim)
+          .filter((item) => !item.context_only && item.source_channel === group.key)
           .map(citationLabel),
-      );
-      const coverage = claim.source_coverage?.[
-        group.key as "uploaded" | "knowledge_base"
-      ];
-      const merged = mergePageLabels([...labels, ...(coverage?.labels || [])]);
-      labels.splice(0, labels.length, ...merged);
-      const related = (coverage?.related_labels || []).filter(
-        (label) => !labels.includes(label),
-      );
+      ]);
+      if (!labels.length && group.key === "leaflet" && claimFromLeaflet(claim))
+        labels.push(claim.source_label || "产品说明书");
       return {
-        key: group.key,
-        title: group.title,
+        ...group,
         labels,
-        related,
-        required: group.required,
+        count: claim.evidence_summary ? coverage?.hit_count ?? labels.length : labels.length,
+        related: mergePageLabels(coverage?.related_labels || []),
       };
     })
-    .filter((group) => group.required || group.labels.length);
+    .filter((group) => group.labels.length);
 }
-// 三联卡·文献来源：固定以「产品说明书 / 企业商品文献 / 本地知识库」为标准来源
-const tripleCardStandardSources = [
-  { key: "leaflet", title: "产品说明书" },
-  { key: "uploaded", title: "企业商品文献" },
-  { key: "knowledge_base", title: "本地知识库" },
-] as const;
-// 同一文献多页标签合并：「xxx.pdf P2」「xxx.pdf P5」→「xxx.pdf P2/P5」，避免重复列示
-function mergePageLabels(labels: string[]) {
-  const pagesByBase = new Map<string, number[]>();
-  const order: string[] = [];
-  for (const label of labels) {
-    const match = /^(.*?)(?:\s+P(\d+))?$/.exec(label);
-    const base = match?.[1] || label;
-    if (!pagesByBase.has(base)) {
-      pagesByBase.set(base, []);
-      order.push(base);
-    }
-    const page = match?.[2] ? Number(match[2]) : null;
-    if (page !== null && !pagesByBase.get(base)!.includes(page)) {
-      pagesByBase.get(base)!.push(page);
-    }
-  }
-  return order.map((base) => {
-    const pages = [...pagesByBase.get(base)!].sort((a, b) => a - b);
-    return pages.length ? `${base} P${pages.join("/P")}` : base;
-  });
-}
-function tripleCardSources(claim: PharmaLiteratureClaim) {
-  const saved = claim.triple_card?.citation_sources || [];
-  return tripleCardStandardSources.map(({ key, title }) => {
-    let labels = mergePageLabels(
-      saved.find((item) => item.key === key)?.labels || [],
-    );
-    if (!labels.length) {
-      labels = mergePageLabels(
-        (claim.citations || [])
-          .filter((item) => item.source_channel === key)
-          .map(citationLabel),
-      );
-    }
-    if (!labels.length && key !== "leaflet") {
-      labels = mergePageLabels(claim.source_coverage?.[key]?.labels || []);
-    }
-    if (!labels.length && key === "leaflet" && claim.source_label) {
-      labels = [`说明书【${claim.source_label}】`];
-    }
-    return { key, title, labels };
-  }).filter((source) => source.labels.length);
-}
-function claimCitationGroups(claim: PharmaLiteratureClaim) {
-  const kbSelected = Boolean(
-    literature.value.kb_ids?.length || literature.value.kb_names?.length,
-  );
-  return citationChannelGroups
-    .map((group) => ({
-      key: group.key,
-      title: group.title,
-      items: (claim.citations || []).filter(
-        (item) => item.source_channel === group.key,
-      ),
-      required: group.required,
-      missText:
-        group.key === "uploaded"
-          ? literatureDocuments.value.length
-            ? "企业文献未命中该卖点，建议补充上传相关文献"
-            : "尚未上传企业文献"
-          : kbSelected
-            ? "本地知识库未检索到该卖点相关内容"
-            : "未接入可用的本地知识库",
-    }))
-    .filter((group) => group.required || group.items.length);
-}
-const literatureClaimGroups = computed(() => {
-  const order: Array<{ type: string; label: string; icon: string }> = [
-    { type: "ingredients", label: "成分卖点", icon: "🧪" },
-    { type: "efficacy", label: "功效卖点", icon: "🎯" },
-    { type: "audience", label: "人群卖点", icon: "👥" },
-  ];
-  return order
-    .map((group) => ({
-      ...group,
-      items: visibleLiteratureClaims.value.filter(
-        (claim) => claim.claim_type === group.type,
-      ),
-    }))
-    .filter((group) => group.items.length);
-});
 const literatureMatched = computed(() => Boolean(literature.value.matched_at));
+const literatureClaimGroups = computed(() =>
+  groupLiteratureClaims(literatureMatched.value ? visibleLiteratureClaims.value : literatureClaims.value),
+);
+type LiteratureGroupType = PharmaLiteratureClaim["claim_type"];
+const collapsedLiteratureGroups = ref(new Set<LiteratureGroupType>());
+const allLiteratureGroupsCollapsed = computed(() =>
+  literatureClaimGroups.value.length > 0 &&
+  literatureClaimGroups.value.every(({ type }) => collapsedLiteratureGroups.value.has(type)),
+);
+watch(
+  [() => project.value?.project_id, () => literature.value.matched_at],
+  () => collapsedLiteratureGroups.value.clear(),
+);
+
+function toggleLiteratureGroup(type: LiteratureGroupType) {
+  const collapsed = collapsedLiteratureGroups.value;
+  if (collapsed.has(type)) collapsed.delete(type);
+  else collapsed.add(type);
+}
+
+function toggleAllLiteratureGroups() {
+  collapsedLiteratureGroups.value = allLiteratureGroupsCollapsed.value
+    ? new Set<LiteratureGroupType>()
+    : new Set(literatureClaimGroups.value.map(({ type }) => type));
+}
+
+async function openLiteratureGroup(type: LiteratureGroupType) {
+  collapsedLiteratureGroups.value.delete(type);
+  await nextTick();
+  focusLiteratureSection("literature-group-" + type);
+}
+
+function focusLiteratureSection(id: string) {
+  const target = document.getElementById(id);
+  target?.focus({ preventScroll: true });
+  target?.scrollIntoView({ block: "start" });
+}
 function literatureClaimDisplayText(claim: PharmaLiteratureClaim) {
-  return claim.claim_type === "ingredients" && claim.product_name
+  return claim.claim_type === "ingredients" && claim.product_name && !claim.text.includes(claim.product_name)
     ? `${claim.product_name} · ${claim.text}`
     : claim.text;
 }
@@ -6634,26 +6550,22 @@ function effectiveLevel(claim: PharmaLiteratureClaim) {
     literatureLevelDrafts.value[claim.claim_id]?.level || claim.evidence_level
   );
 }
-function levelDraft(claim: PharmaLiteratureClaim) {
-  if (!literatureLevelDrafts.value[claim.claim_id]) {
-    literatureLevelDrafts.value[claim.claim_id] = {
-      level: claim.evidence_level,
-      reason: "",
-    };
+function setClaimLevel(claim: PharmaLiteratureClaim, event: Event) {
+  const level = (event.target as HTMLSelectElement).value;
+  if (level === claim.evidence_level) {
+    delete literatureLevelDrafts.value[claim.claim_id];
+    return;
   }
-  return literatureLevelDrafts.value[claim.claim_id];
-}
-function setClaimLevel(
-  claim: PharmaLiteratureClaim,
-  level: PharmaLiteratureClaim["evidence_level"],
-) {
-  levelDraft(claim).level = level;
+  if (level !== "weak" && level !== "none") return;
+  literatureLevelDrafts.value[claim.claim_id] = {
+    level, reason: literatureLevelDrafts.value[claim.claim_id]?.reason || "",
+  };
   if (level === "none") claim.accepted = false;
 }
 // 只有满足逐条勾选框启用条件（非无证据且有文献引用或说明书载明）的卖点才允许一键全选
 const acceptableClaims = computed(() =>
   literatureClaims.value.filter(
-    (claim) => effectiveLevel(claim) !== "none" && claimHasEvidence(claim),
+    (claim) => !claim.restrictive_audience && effectiveLevel(claim) !== "none" && claimHasEvidence(claim),
   ),
 );
 const allClaimsAccepted = computed(
@@ -6667,14 +6579,6 @@ function toggleAllClaimsAccepted() {
   acceptableClaims.value.forEach((claim) => {
     claim.accepted = target;
   });
-  if (target) {
-    nextTick(() => {
-      // 下滑到医学部签字节点，下方的「签字确认卖点验证，进入竞品扫描」按钮也一并进入视野
-      document
-        .getElementById("literature-signoff")
-        ?.scrollIntoView({ behavior: "smooth", block: "start" });
-    });
-  }
 }
 const levelAdjustMissingReason = computed(() =>
   literatureClaims.value.some((claim) => {
@@ -6696,6 +6600,8 @@ const acceptedLiteratureCount = computed(
 const canConfirmLiterature = computed(
   () =>
     literatureMatched.value &&
+    !literatureSourcesLocked.value &&
+    !literatureKbChanged.value &&
     acceptedLiteratureCount.value >= 1 &&
     !levelAdjustMissingReason.value &&
     Boolean(literatureSigner.value.name.trim()) &&
@@ -6721,21 +6627,24 @@ const contentBatch = computed(() => project.value?.content_batch || null);
 const batchFullContents = computed(() =>
   contents.value.filter(
     (item) =>
-      item.batch_role === "full" || item.batch_role === "comment_replies",
+      item.batch_role === "full" || item.batch_role === "comment_replies" || Boolean(item.sample_no),
   ),
 );
+function batchContentChannel(content: PharmaContent) {
+  return content.channel?.trim() || content.platform?.trim() || "未标注平台";
+}
 const batchContentGroups = computed(() => {
   const batch = contentBatch.value;
   if (!batch) return [];
   const channels = [
     ...batch.channels,
     ...batchFullContents.value
-      .map((item) => item.channel || "")
+      .map((item) => batchContentChannel(item))
       .filter((name) => name && !batch.channels.includes(name)),
   ];
   return [...new Set(channels)].map((channel) => {
     const items = batchFullContents.value.filter(
-      (item) => item.channel === channel,
+      (item) => batchContentChannel(item) === channel,
     );
     return {
       channel,
@@ -6776,9 +6685,6 @@ function channelAspect(channel?: string) {
 function aspectStyle(aspect?: string) {
   const [w, h] = (aspect || "3:4").split(":");
   return { aspectRatio: `${w} / ${h}` };
-}
-function sceneNameOf(sceneNo?: string) {
-  return scenes.value.find((scene) => scene.scene_no === sceneNo)?.name || "";
 }
 type DemoBlock = { type: "p" | "ul"; lines: string[] };
 function demoBlocks(body: string): DemoBlock[] {
@@ -6850,9 +6756,11 @@ function selectGeneratedTopics(content?: PharmaContent) {
   const matching = content
     ? matrix
         .filter((group) =>
-          content.scene_no
-            ? group.scene_no === content.scene_no
-            : group.topics.some((topic) => topic.channel === content.channel),
+          content.topic_group
+            ? group.group === content.topic_group
+            : content.gap_id
+              ? group.gap_id === content.gap_id
+              : group.topics.some((topic) => topic.channel === batchContentChannel(content)),
         )
         .flatMap((group) => group.topics)
     : matrix.flatMap((group) => group.topics);
@@ -7206,6 +7114,7 @@ watch(
   () => project.value?.project_id,
   () => {
     literatureLevelDrafts.value = {};
+    literatureFiles.value = [];
     channelFile.value = null;
     channelsAnalyzing.value = false;
     const signoff = project.value?.literature_signoff;
@@ -7243,7 +7152,6 @@ watch(workflowComment, (value, oldValue) => {
 watch(activeStep, (step) => {
   if (step === 3 && !kbOptions.value.length) loadKbOptions();
   if (step === 4) {
-    loadCompetitorCaps();
     const projectId = project.value?.project_id;
     if (
       competitorAutoRun.value &&
@@ -7253,7 +7161,22 @@ watch(activeStep, (step) => {
       !competitorAutoAttempts.has(projectId)
     ) {
       competitorAutoAttempts.add(projectId);
-      void nextTick(() => runCompetitorAutoFlow());
+      void nextTick(() => {
+        if (activeStep.value !== 4 || project.value?.project_id !== projectId || competitor.value?.items?.length) {
+          competitorAutoAttempts.delete(projectId);
+          return;
+        }
+        void runCompetitorAutoFlow();
+      });
+    } else {
+      void loadCompetitorCaps();
+    }
+  }
+  if (step === 5) {
+    const projectId = project.value?.project_id;
+    if (projectId && !sceneCandidates.value.length && scenePrerequisites.value.ready && !sceneAutoAttempts.has(projectId)) {
+      sceneAutoAttempts.add(projectId);
+      void generateSceneCandidates();
     }
   }
   if (step === 6 || step === 9) {
@@ -7311,6 +7234,12 @@ onMounted(async () => {
     localStorage.removeItem(LAST_PROJECT_KEY);
   }
 });
+onActivated(() => {
+  // The route is kept alive while the user visits configuration. Refresh the
+  // credential capability when returning so a previously cached "missing key"
+  // warning cannot outlive a successful save.
+  if (activeStep.value === 4) void loadCompetitorCaps(true);
+});
 onBeforeUnmount(() => {
   window.removeEventListener("scroll", updateBackToTop, { capture: true });
   clearInterval(reworkTimer);
@@ -7337,10 +7266,18 @@ function purgeLegacyEndorsement<T>(node: T): T {
     return node.map((item) => purgeLegacyEndorsement(item)) as T;
   }
   if (node && typeof node === "object") {
+    // 术语迁移只用于旧版展示文案，采集快照、评论及证据必须保留原文。
+    const isSample = "voice_id" in node || ("item_id" in node && "kind" in node);
     return Object.fromEntries(
       Object.entries(node as Record<string, unknown>).map(([key, value]) => [
         key,
-        purgeLegacyEndorsement(value),
+        key === "quote" ||
+        key === "note" ||
+        key === "source_text" ||
+        key === "excerpt" ||
+        (isSample && (key === "text" || key === "title"))
+          ? value
+          : purgeLegacyEndorsement(value),
       ]),
     ) as T;
   }
@@ -7358,7 +7295,6 @@ function normalizeProject(raw: PharmaProject) {
     ...data,
     dimensions: data.dimensions || [],
     safety_constraints: data.safety_constraints || [],
-    scenes: data.scenes || [],
     user_voices_pool: data.user_voices_pool || [],
     claims: data.claims || [],
     literature: data.literature || {
@@ -7382,7 +7318,13 @@ function normalizeProject(raw: PharmaProject) {
       step_status: {},
     },
   } as PharmaProject;
-  selectedKbIds.value = [...(normalized.literature?.kb_ids || [])];
+  if (normalized.project_id !== project.value?.project_id || normalized.literature?.matched_at) {
+    literatureTier.value = normalized.literature?.tier || "light";
+    // 同项目追加资料时保留尚未提交的选择，包括主动清空的空数组。
+    selectedKbIds.value = normalized.literature?.kb_auto && normalized.workflow?.current_step === 3
+      ? []
+      : [...(normalized.literature?.kb_ids || [])];
+  }
   const aiKbIds = normalized.compliance?.ai_review?.kb_ids;
   complianceKbIds.value = [
     ...(aiKbIds?.length ? aiKbIds : selectedKbIds.value),
@@ -7413,7 +7355,9 @@ function normalizeProject(raw: PharmaProject) {
     );
   normalized.dimensions = (normalized.dimensions || []).map((dimension) => ({
     ...dimension,
-    items: defaultConfirm(dimension.items || []),
+    items: dimensionKey(dimension) === "channels"
+      ? (dimension.items || [])
+      : defaultConfirm(dimension.items || []),
   }));
   normalized.safety_constraints = defaultConfirm(normalized.safety_constraints);
   userNotes.value = (normalized.user_notes || []).map((note) => ({
@@ -7545,11 +7489,13 @@ function handleFileInput(event: Event) {
   setFile((event.target as HTMLInputElement).files?.[0]);
 }
 function canVisitStep(step: number) {
-  return Boolean(project.value) && step <= currentStep.value;
+  return Boolean(project.value) && visibleWorkflowSteps.some((item) => item.step === step) && step <= currentStep.value;
 }
 function selectStep(step: number) {
   if (canVisitStep(step)) activeStep.value = step;
 }
+// Step 5 场景翻译支持返工。后端会保留竞品扫描和真实评论样本，
+// 清空旧场景确认状态后回到场景生成步骤。
 const NON_RETRYABLE_STEPS = new Set([2, 7, 8]);
 const viewingDoneStep = computed(
   () => Boolean(project.value) && activeStep.value < currentStep.value,
@@ -7624,9 +7570,9 @@ async function analyze() {
     notify(`识别完成：${filledFieldCount.value} 个字段，已自动勾选确认，请核对`);
     await loadHistory();
   } catch (error) {
-    notify(extractError(error), "error");
+    if (context === projectContext) notify(extractError(error), "error");
   } finally {
-    analyzing.value = false;
+    if (context === projectContext) analyzing.value = false;
   }
 }
 async function loadHistory() {
@@ -7786,7 +7732,7 @@ function onFieldValueChange(field: PharmaField) {
   }
 }
 function confirmProfile() {
-  if (!project.value) return;
+  if (!project.value || channelsAnalyzing.value) return;
   const skippableCodes = new Set(["approval_number", "approval_type"]);
   const missing = project.value.fields.filter((field) => {
     if (!field.critical) return false;
@@ -7861,6 +7807,8 @@ async function uploadLiterature() {
     !project.value ||
     literatureSourcesLocked.value ||
     literatureUploading.value ||
+    openingProjectId.value ||
+    analyzing.value ||
     !literatureFiles.value.length
   )
     return;
@@ -7891,60 +7839,83 @@ async function uploadLiterature() {
     notify(`已自动清除无法上传的文件：${rejected.join("、")}`, "warning");
   if (!accepted.length) return;
   if (accepted.length > 10) return notify("单次最多上传 10 份文献", "error");
+  const projectId = project.value.project_id;
+  const context = projectContext;
   literatureUploading.value = true;
   try {
     const response = await pharmaTranslatorApi.uploadLiterature(
-      project.value.project_id,
+      projectId,
       { docKind: literatureDocKind.value, files: accepted },
     );
+    if (!isCurrentProject(projectId, context)) return;
     const failures = (response.data.data as any)?.literature_upload_failures as
       | { filename: string; reason: string }[]
       | undefined;
     project.value = normalizeProject(response.data.data);
     literatureFiles.value = [];
+    if (project.value.literature?.sources_changed) {
+      literatureLevelDrafts.value = {};
+      literatureChecklist.value = emptyLiteratureChecklist(false);
+    }
     if (failures?.length)
       notify(
-        `已上传 ${accepted.length - failures.length} 份；以下文件失败已自动清除：` +
+        `已上传 ${accepted.length - failures.length} 份，请重新匹配。已跳过以下文件 ` +
           failures.map((f) => `${f.filename}（${f.reason}）`).join("、"),
         "warning",
       );
-    else notify("文献已上传并切片，请重新执行文献匹配");
+    else notify(project.value.literature?.sources_changed
+      ? "文献已追加，请重新匹配全部资料"
+      : "文献已上传，可以继续添加或开始匹配");
   } catch (error) {
+    if (!isCurrentProject(projectId, context)) return;
     literatureFiles.value = [];
     notify(`${extractError(error)}（失败文件已自动清除）`, "error");
   } finally {
-    literatureUploading.value = false;
+    if (context === projectContext) literatureUploading.value = false;
   }
 }
 async function removeLiterature(docId: string) {
-  if (!project.value || literatureSourcesLocked.value || literatureUploading.value)
+  if (
+    !project.value ||
+    literatureSourcesLocked.value ||
+    literatureUploading.value ||
+    openingProjectId.value ||
+    analyzing.value
+  )
     return;
+  const projectId = project.value.project_id;
+  const context = projectContext;
   literatureUploading.value = true;
   try {
     const response = await pharmaTranslatorApi.deleteLiterature(
-      project.value.project_id,
+      projectId,
       docId,
     );
+    if (!isCurrentProject(projectId, context)) return;
     project.value = normalizeProject(response.data.data);
     notify("文献已移除，请重新执行文献匹配");
   } catch (error) {
-    notify(extractError(error), "error");
+    if (isCurrentProject(projectId, context)) notify(extractError(error), "error");
   } finally {
-    literatureUploading.value = false;
+    if (context === projectContext) literatureUploading.value = false;
   }
 }
 async function pollLiteratureMatch(
   projectId: string,
   previousMatchedAt: string | null,
+  context: number,
 ) {
   const deadline = Date.now() + 240000;
-  while (Date.now() < deadline) {
+  while (isCurrentProject(projectId, context) && Date.now() < deadline) {
     await new Promise((resolve) => setTimeout(resolve, 5000));
+    if (!isCurrentProject(projectId, context)) return null;
     try {
       const response = await pharmaTranslatorApi.get(projectId);
-      const latest = normalizeProject(response.data.data);
+      if (!isCurrentProject(projectId, context)) return null;
+      const latest = response.data.data;
       const matchedAt = latest.literature?.matched_at || null;
-      if (matchedAt && matchedAt !== previousMatchedAt) return latest;
+      if (matchedAt && matchedAt !== previousMatchedAt)
+        return normalizeProject(latest);
     } catch {
       // 后端重启或网络抖动时继续轮询，直到超时
     }
@@ -7952,30 +7923,48 @@ async function pollLiteratureMatch(
   return null;
 }
 async function runLiteratureMatch() {
-  if (!project.value || literatureMatching.value) return;
+  if (
+    !project.value ||
+    literatureSourcesLocked.value ||
+    literatureMatching.value ||
+    literatureUploading.value ||
+    openingProjectId.value ||
+    analyzing.value
+  )
+    return;
+  if (selectedKbIds.value.length > 8) return notify("最多选择 8 个知识库", "warning");
   literatureMatching.value = true;
   const projectId = project.value.project_id;
+  const context = projectContext;
   const previousMatchedAt = project.value.literature?.matched_at || null;
   try {
     const response = await pharmaTranslatorApi.matchLiterature(projectId, {
-      kbIds: selectedKbIds.value,
+      kbIds: [...selectedKbIds.value],
       tier: literatureTier.value,
     });
+    if (!isCurrentProject(projectId, context)) return;
     project.value = normalizeProject(response.data.data);
     literatureLevelDrafts.value = {};
+    if (previousMatchedAt) literatureChecklist.value = emptyLiteratureChecklist(false);
     const accepted = autoAcceptLiteratureClaims();
     notify(`文献匹配完成，已自动勾选 ${accepted} 条有证据的卖点，请逐条核对`);
   } catch (error) {
-    // 匹配含知识库检索 + 生成模型分析，耗时可能超过 2 分钟；长连接被代理/网络重置
-    // 或前端超时时后端通常仍在继续执行，改为轮询项目状态取回结果。
+    if (!isCurrentProject(projectId, context)) return;
+    // 代理中断时任务仍可能运行。只轮询同一项目，不重发匹配请求。
     const axiosError = error as AxiosError;
-    if (axiosError.response) {
+    if (axiosError.response && ![502, 504].includes(axiosError.response.status)) {
       notify(extractError(error), "error");
     } else {
-      const recovered = await pollLiteratureMatch(projectId, previousMatchedAt);
+      const recovered = await pollLiteratureMatch(
+        projectId,
+        previousMatchedAt,
+        context,
+      );
+      if (!isCurrentProject(projectId, context)) return;
       if (recovered) {
-        if (project.value?.project_id === projectId) project.value = recovered;
+        project.value = recovered;
         literatureLevelDrafts.value = {};
+        if (previousMatchedAt) literatureChecklist.value = emptyLiteratureChecklist(false);
         const accepted = autoAcceptLiteratureClaims();
         notify(`文献匹配完成，已自动勾选 ${accepted} 条有证据的卖点，请逐条核对`);
       } else {
@@ -7983,11 +7972,12 @@ async function runLiteratureMatch() {
       }
     }
   } finally {
-    literatureMatching.value = false;
+    if (context === projectContext) literatureMatching.value = false;
   }
 }
 async function confirmLiterature() {
   if (!canConfirmLiterature.value) {
+    if (literatureKbChanged.value) return notify("知识库选择已更改，请先重新匹配", "warning");
     if (levelAdjustMissingReason.value)
       return notify("调整证据等级必须填写理由", "warning");
     if (
@@ -8052,6 +8042,31 @@ const anchorSlug = (s?: string) =>
   encodeURIComponent(s || "default").replace(/%/g, "");
 const batchGroupAnchor = (ch?: string) => `batch-group-${anchorSlug(ch)}`;
 const contentAnchor = (id: string) => `content-card-${id}`;
+const batchContentAnchor = (id: string) => `batch-content-${id}`;
+const sceneAnchor = (id?: string) => `scene-card-${anchorSlug(id)}`;
+async function jumpToLinkedContent(contentId: string) {
+  if (activeStep.value !== 9) {
+    if (!canVisitStep(9)) return notify("内容步骤尚未开放", "warning");
+    activeStep.value = 9;
+    await nextTick();
+  }
+  const target = document.getElementById(batchContentAnchor(contentId)) || document.getElementById(contentAnchor(contentId));
+  if (target) target.scrollIntoView({ behavior: "smooth", block: "start" });
+  else notify("该场景暂未找到对应内容卡片", "warning");
+}
+async function jumpToScene(sceneId: string) {
+  if (activeStep.value !== 5) {
+    if (!canVisitStep(5)) return notify("场景步骤尚未开放", "warning");
+    activeStep.value = 5;
+    await nextTick();
+  }
+  const target = document.getElementById(sceneAnchor(sceneId));
+  if (target) target.scrollIntoView({ behavior: "smooth", block: "start" });
+  else notify("未找到对应场景卡片", "warning");
+}
+function jumpToBatchContent(content: PharmaContent) {
+  scrollToAnchor(batchContentAnchor(content.content_id));
+}
 function scrollToAnchor(id: string) {
   document
     .getElementById(id)
@@ -8073,8 +8088,9 @@ function updateBackToTop() {
 }
 function backToBatch(content: PharmaContent) {
   const el =
+    document.getElementById(batchContentAnchor(content.content_id)) ||
     document.getElementById(
-      batchGroupAnchor(content.channel || content.platform),
+      batchGroupAnchor(batchContentChannel(content)),
     ) || document.getElementById("batch-report-top");
   el?.scrollIntoView({ behavior: "smooth", block: "start" });
 }
@@ -8084,51 +8100,175 @@ function jumpToContent(channel: string) {
   else notify("该平台暂无内容卡片", "warning");
 }
 async function copyContent(content: PharmaContent) {
-  const text = content.body_with_footnotes || content.body || "";
+  const text = contentWithFootnotes(content, literatureClaims.value);
   const ok = await copyToClipboard(text).catch(() => false);
-  if (ok) notify(content.footnotes?.length ? "已复制（含文献脚注）" : "已复制");
+  if (ok) notify(text.includes("参考文献") ? "已复制（含文献脚注）" : "已复制");
   else notify("复制失败，请手动选择文本复制", "error");
 }
-function citationIcon(channel?: string) {
-  return (
-    (
-      {
-        leaflet: "mdi-file-document-outline",
-        uploaded: "mdi-file-upload-outline",
-        knowledge_base: "mdi-database-outline",
-        pubmed: "mdi-earth",
-      } as Record<string, string>
-    )[channel || ""] || "mdi-book-open-page-variant-outline"
-  );
-}
-function toggleSceneDeleted(scene: PharmaScene) {
-  scene.deleted = !scene.deleted;
-  if (scene.deleted) scene.selected = false;
-}
-async function confirmScenes() {
-  if (
-    selectedSceneCount.value < 1 ||
-    selectedSceneCount.value > MAX_SELECTED_SCENES
-  )
-    return notify(`请选择 1—${MAX_SELECTED_SCENES} 个重点场景`, "warning");
-  await runAction(
-    "confirm_scenes",
-    { scenes: scenes.value },
-    "场景已锁定，进入合规过滤",
-  );
-  if (activeStep.value === 5) {
-    nextTick(() => scrollToAnchor("scene-step"));
-  }
+async function copyLiteratureClaims(claim?: PharmaLiteratureClaim) {
+  if (literatureKbChanged.value || literatureUploading.value) return notify("资料已更改，请先重新匹配", "warning");
+  const selected = (claim ? [claim] : visibleLiteratureClaims.value)
+    .filter((item) => item.accepted && effectiveLevel(item) !== "none")
+    .map((item) => ({
+      ...item,
+      citations: literatureCitations(item),
+      evidence_level: effectiveLevel(item),
+    }));
+  const text = formatClaimsWithFootnotes(selected, project.value?.product_name || "");
+  if (!text) return notify("暂无带可追溯引用的卖点可复制", "warning");
+  const ok = await copyToClipboard(text).catch(() => false);
+  if (ok) notify("已复制卖点及文献脚注，请按原文条件复核后使用");
+  else notify("复制失败，请手动选择文本复制", "error");
 }
 const competitorAnalysis = computed(() => competitor.value?.analysis || null);
+const socialPlatforms = ["douyin", "xiaohongshu", "zhihu"];
+const ecommercePlatforms = ["taobao", "jd", "ecommerce"];
+const competitorSocialItems = computed(() =>
+  competitor.value?.social_items?.length
+    ? competitor.value.social_items
+    : (competitor.value?.items || []).filter((item) =>
+        socialPlatforms.includes(item.platform),
+      ),
+);
+const competitorEcommerceItems = computed(() =>
+  (competitor.value?.ecommerce_items?.length
+    ? competitor.value.ecommerce_items
+    : (competitor.value?.items || []).filter((item) =>
+        ecommercePlatforms.includes(item.platform),
+      )
+  ).filter((item) => item.kind === "product" || item.kind === "review"),
+);
+const competitorSocialPlatform = ref<"all" | "douyin" | "xiaohongshu">("all");
+const competitorEcommercePlatform = ref<"all" | "taobao" | "jd">("all");
+const competitorSocialCounts = computed(() => ({
+  douyin: competitorSocialItems.value.filter((item) => item.platform === "douyin").length,
+  xiaohongshu: competitorSocialItems.value.filter((item) => item.platform === "xiaohongshu")
+    .length,
+}));
+const competitorEcommerceCounts = computed(() => ({
+  taobao: competitorEcommerceItems.value.filter((item) => item.platform === "taobao").length,
+  jd: competitorEcommerceItems.value.filter((item) => item.platform === "jd").length,
+}));
+const filteredSocialItems = computed(() =>
+  competitorSocialItems.value.filter(
+    (item) =>
+      competitorSocialPlatform.value === "all" ||
+      item.platform === competitorSocialPlatform.value,
+  ),
+);
+const filteredEcommerceItems = computed(() =>
+  competitorEcommerceItems.value.filter(
+    (item) =>
+      competitorEcommercePlatform.value === "all" ||
+      item.platform === competitorEcommercePlatform.value,
+  ),
+);
+const competitorReportGroups = computed(() =>
+  [
+    { label: "社交类", platforms: socialPlatforms },
+    { label: "电商类", platforms: ecommercePlatforms },
+  ].map(({ label, platforms }) => ({
+    label,
+    templates: (competitorAnalysis.value?.formula_templates || []).filter((tpl) =>
+      platforms.includes(tpl.platform || ""),
+    ),
+    strategies: (competitorAnalysis.value?.platform_strategy || []).filter((row) =>
+      platforms.includes(row.platform),
+    ),
+  })),
+);
+function formatCompetitorPrice(price?: number | null) {
+  return typeof price === "number" && Number.isFinite(price) && price > 0
+    ? "¥" + price.toFixed(2)
+    : "—";
+}
+const COMPETITOR_PAGE_SIZE = 50;
+const competitorSocialKind = ref<"post" | "comment">("post");
+const competitorSocialPage = ref(1);
+const competitorSocialPosts = computed(() =>
+  filteredSocialItems.value
+    .filter((item) => item.kind === "post")
+    .sort((left, right) => (right.likes || right.heat || 0) - (left.likes || left.heat || 0)),
+);
+const competitorSocialComments = computed(() =>
+  filteredSocialItems.value.filter((item) => item.kind === "comment"),
+);
+const competitorSocialSelectedItems = computed(() =>
+  competitorSocialKind.value === "comment"
+    ? competitorSocialComments.value
+    : competitorSocialPosts.value,
+);
+const competitorSocialPageCount = computed(() =>
+  Math.max(1, Math.ceil(competitorSocialSelectedItems.value.length / COMPETITOR_PAGE_SIZE)),
+);
+const competitorSocialPageItems = computed(() =>
+  competitorSocialSelectedItems.value.slice(
+    (competitorSocialPage.value - 1) * COMPETITOR_PAGE_SIZE,
+    competitorSocialPage.value * COMPETITOR_PAGE_SIZE,
+  ),
+);
+const competitorEcommerceKind = ref<"product" | "review">("product");
+const competitorEcommercePage = ref(1);
+const competitorEcommerceProducts = computed(() =>
+  filteredEcommerceItems.value
+    .filter((item) => item.kind === "product")
+    .sort((left, right) => (right.sales || 0) - (left.sales || 0)),
+);
+const competitorEcommerceReviews = computed(() =>
+  filteredEcommerceItems.value.filter((item) => item.kind === "review"),
+);
+const competitorEcommerceSelectedItems = computed(() =>
+  competitorEcommerceKind.value === "review"
+    ? competitorEcommerceReviews.value
+    : competitorEcommerceProducts.value,
+);
+const competitorEcommercePageCount = computed(() =>
+  Math.max(1, Math.ceil(competitorEcommerceSelectedItems.value.length / COMPETITOR_PAGE_SIZE)),
+);
+const competitorEcommercePageItems = computed(() =>
+  competitorEcommerceSelectedItems.value.slice(
+    (competitorEcommercePage.value - 1) * COMPETITOR_PAGE_SIZE,
+    competitorEcommercePage.value * COMPETITOR_PAGE_SIZE,
+  ),
+);
+watch([competitorSocialPlatform, competitorSocialKind], () => {
+  competitorSocialPage.value = 1;
+});
+watch([competitorEcommercePlatform, competitorEcommerceKind], () => {
+  competitorEcommercePage.value = 1;
+});
+watch(
+  () => competitorSocialSelectedItems.value.length,
+  () => {
+    competitorSocialPage.value = 1;
+  },
+);
+watch(
+  () => competitorEcommerceSelectedItems.value.length,
+  () => {
+    competitorEcommercePage.value = 1;
+  },
+);
 watch(
   () => project.value?.project_id,
   () => {
-    competitorSupplementCompleted.value = false;
+    competitorSupplementPrepared.value = false;
+    competitorPlatformsEdited.value = false;
+    competitorSocialPlatform.value = "all";
+    competitorEcommercePlatform.value = "all";
+    competitorSocialKind.value = "post";
+    competitorEcommerceKind.value = "product";
+    competitorKeywords.value = "";
+    competitorPlatforms.value = ["douyin", "xiaohongshu", "taobao", "jd"];
+    competitorSocialCount.value = 100;
+    competitorEcommerceCount.value = 10;
+    competitorSocialPage.value = 1;
+    competitorEcommercePage.value = 1;
   },
 );
-const sampleAssessment = computed(
-  () => competitorAnalysis.value?.sample_assessment || null,
+const sampleAssessment = computed(() => competitorAnalysis.value?.sample_assessment || null);
+const competitorSupplementCompleted = computed(
+  () => !competitor.value?.analysis_stale && !!sampleAssessment.value?.supplement_completed,
 );
 const samplePlatformSummary = computed(() =>
   Object.entries(sampleAssessment.value?.platform_counts || {})
@@ -8144,41 +8284,37 @@ async function applySampleSuggestions(scanNow: boolean) {
     competitorSupplementCompleted.value
   )
     return;
-  // 合并建议关键词，保留用户已填写的
-  const keywords = [
-    ...splitLines(competitorKeywords.value),
-    ...(assessment.suggested_keywords || []),
-  ];
-  competitorKeywords.value = [...new Set(keywords)].join("\n");
-  // 旧分析无结构化建议时，至少补上电商平台以获取价格数据
-  const platforms = assessment.suggested_platforms?.length
-    ? assessment.suggested_platforms
-    : (["ecommerce"] as CompetitorPlatform[]);
-  competitorPlatforms.value = [
-    ...new Set([...competitorPlatforms.value, ...platforms]),
-  ];
-  competitorPerKeyword.value = Math.min(
-    50,
-    Math.max(Number(competitorPerKeyword.value) || 20, 30),
-  );
-  if (competitorMode.value === "light") {
-    competitorMode.value = competitorCaps.value?.tikhub_configured
-      ? "deep"
-      : "standard";
-  }
   if (!scanNow) {
-    notify("已填入补采参数，可调整后点击「补采」", "success");
+    const suggestions = (assessment.suggested_platforms || []).flatMap(
+      (p): CompetitorPlatform[] =>
+        p === "ecommerce" ? ["taobao", "jd"] : p === "zhihu" ? [] : [p],
+    );
+    const platforms: CompetitorPlatform[] = suggestions.length
+      ? suggestions
+      : ["taobao", "jd"];
+    if (!competitorPlatformsEdited.value) competitorPlatforms.value = [...new Set(platforms)];
+    const entered = [...new Set(splitLines(competitorKeywords.value))];
+    const suggested = splitLines((assessment.suggested_keywords || []).join("\n"));
+    const additions = [...new Set(suggested)].filter((keyword) => !entered.includes(keyword));
+    const available = Math.max(0, 8 - entered.length);
+    competitorKeywords.value = [...additions.slice(0, available), ...entered].join("\n");
+    competitorSupplementPrepared.value = true;
+    notify(
+      additions.length > available
+        ? "已保留手动关键词，建议词未全部填入，请核对后再采集"
+        : "已填入补采参数，可调整后点击「一键补采」",
+      "success",
+    );
+    await nextTick();
+    scrollToAnchor("competitor-scan-form");
     return;
   }
-  competitorAutoRunning.value = true;
-  try {
-    const scanned = await scanCompetitors();
-    if (!scanned) return;
-    const analyzed = await analyzeCompetitors();
-    if (analyzed) competitorSupplementCompleted.value = true;
-  } finally {
-    competitorAutoRunning.value = false;
-  }
+  // 已编辑的表单按原样提交，不再合并已移除的平台或关键词。
+  if (!competitorSupplementPrepared.value && !competitorKeywords.value.trim())
+    competitorKeywords.value = splitLines((assessment.suggested_keywords || []).join("\n"))
+      .slice(0, 8)
+      .join("\n");
+  await runCompetitorAutoFlow(true);
 }
 const competitorItemMap = computed(
   () =>
@@ -8186,6 +8322,14 @@ const competitorItemMap = computed(
       (competitor.value?.items || []).map((item) => [item.item_id, item]),
     ),
 );
+const competitorPreviewId = ref("");
+const competitorPreview = computed(() =>
+  competitorPreviewId.value ? competitorItemMap.value.get(competitorPreviewId.value) : undefined,
+);
+watch([() => project.value?.project_id, activeStep], () => {
+  competitorPreviewId.value = "";
+});
+
 const competitorGaps = computed<CompetitorGap[]>(
   () => competitorAnalysis.value?.gap_map || [],
 );
@@ -8212,6 +8356,8 @@ function selectGaps(mode: "all" | "P0" | "invert" | "none") {
         ? !gap.selected
         : false;
     toggleGap(gap, next);
+    if (next && (mode === "all" || mode === "P0"))
+      gap.priority = gap.suggested_priority;
   }
 }
 function selectGapsAndScroll(mode: "all") {
@@ -8231,6 +8377,10 @@ watch(
   ],
   () => {
     const state = competitor.value;
+    if (state?.analysis && !state.analysis_stale && !state.confirmed_at &&
+        currentStep.value === 4 && !readOnly.value) {
+      prepareGapSelection(state.analysis.gap_map || []);
+    }
     competitorOurPrice.value = state?.our_price || "";
     competitorRadarBrands.value = [
       ...new Set([
@@ -8267,9 +8417,12 @@ function heatEngagementText(ids: string[], commercialIds: string[] = []) {
   if (!values.length) return "-";
   return `${values.join("/")}赞${commercialIds.length ? "（商单）" : ""}`;
 }
+const competitorNotices = computed(() => scanNotices(competitor.value?.warnings));
 const competitorCollectionSummary = computed(() =>
   (competitor.value?.scans || [])
     .map((scan) => {
+      if (!scan.product_filtered && competitor.value?.excluded_ids?.length)
+        return "历史采集（已按产品筛选）";
       const counts = (scan.keyword_counts || [])
         .map(
           (row) =>
@@ -8278,7 +8431,7 @@ const competitorCollectionSummary = computed(() =>
             }条`,
         )
         .join(" + ");
-      return `${scan.mode_label}${
+      return `${displaySource(scan.mode_label)}${
         counts ? ` ${counts}` : `（${scan.added} 条）`
       }`;
     })
@@ -8311,8 +8464,11 @@ function anchorStanceLabel(stance: string) {
 }
 const canConfirmCompetitor = computed(
   () =>
-    selectedGapCount.value > 0 &&
+    selectedP0Count.value > 0 &&
     !competitor.value?.analysis_stale &&
+    !competitorScanning.value &&
+    !competitorAnalyzing.value &&
+    !competitorAutoRunning.value &&
     competitorGaps.value.every(
       (gap) => !gap.selected || gap.priority === "P0" || gap.priority === "P1",
     ),
@@ -8320,29 +8476,18 @@ const canConfirmCompetitor = computed(
 const competitorPlatformOptions = [
   { value: "douyin", title: "抖音" },
   { value: "xiaohongshu", title: "小红书" },
-  { value: "zhihu", title: "知乎" },
-  { value: "ecommerce", title: "电商" },
+  { value: "taobao", title: "淘宝/天猫" },
+  { value: "jd", title: "京东" },
 ];
-// 知乎 API 链接（api.zhihu.com）需要登录，转换为可直接打开的网页链接
-const ZHIHU_WEB_PATHS: Record<string, string> = {
-  answers: "https://www.zhihu.com/answer/",
-  articles: "https://zhuanlan.zhihu.com/p/",
-  questions: "https://www.zhihu.com/question/",
-  zvideos: "https://www.zhihu.com/zvideo/",
-  pins: "https://www.zhihu.com/pin/",
-};
-function webUrl(url?: string) {
-  const match = url?.match(
-    /^https?:\/\/api\.zhihu\.com\/(answers|articles|questions|zvideos|pins)\/(\d+)/,
-  );
-  return match ? ZHIHU_WEB_PATHS[match[1]] + match[2] : url;
-}
 function competitorPlatformLabel(platform?: string) {
   return (
     competitorPlatformOptions.find((item) => item.value === platform)?.title ||
-    platform ||
+    (platform === "ecommerce" ? "电商" : platform === "zhihu" ? "知乎" : platform === "user_import" ? "人工导入" : platform) ||
     "未知平台"
   );
+}
+function competitorKindLabel(kind?: string) {
+  return ({ product: "商品", review: "商品评价", comment: "用户评论", post: "帖子 / 笔记", hot: "热点", page: "页面" } as Record<string, string>)[kind || ""] || kind || "内容";
 }
 function splitLines(value: string) {
   return value
@@ -8350,55 +8495,118 @@ function splitLines(value: string) {
     .map((item) => item.trim())
     .filter(Boolean);
 }
-async function loadCompetitorCaps() {
-  if (competitorCaps.value) return;
+async function loadCompetitorCaps(force = false) {
+  if (competitorCaps.value && !force) return;
+  if (force) competitorCapsRefreshing.value = true;
   try {
     const response = await pharmaTranslatorApi.competitorCapabilities();
     competitorCaps.value = response.data.data;
-    if (competitorCaps.value.tikhub_configured) competitorMode.value = "deep";
-    else if (competitorCaps.value.opencli_available)
-      competitorMode.value = "standard";
+    competitorMode.value = "justone";
   } catch {
     competitorCaps.value = null;
+  } finally {
+    if (force) competitorCapsRefreshing.value = false;
   }
 }
-async function scanCompetitors(): Promise<boolean> {
-  if (!project.value || competitorScanning.value || competitorAnalyzing.value)
+async function scanCompetitors(supplement = false, ecommerceOnly = false): Promise<boolean> {
+  if (
+    !project.value ||
+    competitorScanning.value ||
+    competitorAnalyzing.value ||
+    openingProjectId.value ||
+    analyzing.value
+  )
     return false;
-  // 「开始实时采集 / 补采」统一走 TikHub 深度档
-  await loadCompetitorCaps();
-  if (competitorCaps.value && !competitorCaps.value.tikhub_configured) {
-    notify("TikHub 未配置（缺少 API Key），无法实时采集", "error");
-    return false;
-  }
-  competitorMode.value = "deep";
-  if (!competitorPlatforms.value.length)
-    competitorPlatforms.value = ["douyin", "xiaohongshu"];
-  const urls = splitLines(competitorUrls.value);
   const projectId = project.value.project_id;
   const context = projectContext;
   competitorScanning.value = true;
   try {
+    // 先锁定按钮，避免等待能力配置期间重复发起采集。
+    // 用户可能刚在配置页保存密钥，扫描前重新读取服务端状态。
+    await loadCompetitorCaps(true);
+    if (!isCurrentProject(projectId, context)) return false;
+    if (!competitorCaps.value) {
+      notify("无法读取 Just API 配置状态，请检查网络后重试", "error");
+      return false;
+    }
+    if (!competitorCaps.value.just_api_configured) {
+      notify("请在配置文件的模型配置中保存采集密钥", "error");
+      return false;
+    }
+    competitorMode.value = "justone";
+    const platforms = ecommerceOnly ? ["taobao", "jd"] : [...competitorPlatforms.value];
+    const keywords = [...new Set(splitLines(competitorKeywords.value))];
+    if (!platforms.length || keywords.length > 8) {
+      notify(
+        !platforms.length ? "请至少选择一个采集平台" : "最多可填写 8 个关键词",
+        "warning",
+      );
+      return false;
+    }
+    const socialCount = Number(competitorSocialCount.value);
+    const ecommerceCount = Number(competitorEcommerceCount.value);
+    const needsSocial = platforms.some((p) => p === "douyin" || p === "xiaohongshu");
+    const needsProducts = platforms.some((p) => p === "taobao" || p === "jd");
+    if (
+      needsSocial &&
+      (!Number.isInteger(socialCount) || socialCount < 1 || socialCount > 500)
+    ) {
+      notify("社交每平台采集数请填写 1 至 500 的整数", "warning");
+      return false;
+    }
+    if (
+      needsProducts &&
+      (!Number.isInteger(ecommerceCount) || ecommerceCount < 1 || ecommerceCount > 10)
+    ) {
+      notify("电商每平台竞品数请填写 1 至 10 的整数", "warning");
+      return false;
+    }
+    const urls = splitLines(competitorUrls.value);
     const response = await pharmaTranslatorApi.scanCompetitors(projectId, {
-      mode: "deep",
-      platforms: competitorPlatforms.value,
-      keywords: splitLines(competitorKeywords.value),
+      mode: "justone",
+      platforms,
+      keywords,
+      one_click_supplement: supplement,
       brands: splitLines(competitorBrands.value),
       urls,
-      per_keyword: Math.min(
-        50,
-        Math.max(1, Number(competitorPerKeyword.value) || 20),
-      ),
+      per_keyword: Math.min(50, Math.max(1, Number(competitorPerKeyword.value) || 20)),
+      social_count: needsSocial ? socialCount : 100,
+      ecommerce_count: needsProducts ? ecommerceCount : 10,
     });
-    if (context !== projectContext || project.value?.project_id !== projectId)
+    if (context !== projectContext || project.value?.project_id !== projectId) return false;
+    const latest = response.data.data.competitor?.scans?.slice(-1)[0];
+    if (
+      supplement &&
+      (!latest ||
+        (latest.scan_id &&
+          latest.scan_id === project.value.competitor?.scans?.slice(-1)[0]?.scan_id))
+    ) {
+      notify("未收到新的补采记录，请刷新采集记录核对", "warning");
       return false;
-    project.value = normalizeProject(response.data.data);
-    const latest = project.value.competitor?.scans?.slice(-1)[0];
+    }
+    if (
+      latest &&
+      !latest.added &&
+      !latest.updated &&
+      project.value.competitor &&
+      project.value.competitor.analyzed_at === response.data.data.competitor?.analyzed_at
+    ) {
+      // 没有变化时保留尚未确认的切口和优先级。
+      const analysis = project.value.competitor.analysis;
+      const refreshed = normalizeProject(response.data.data);
+      if (refreshed.competitor) refreshed.competitor.analysis = analysis;
+      project.value = refreshed;
+    } else {
+      project.value = normalizeProject(response.data.data);
+    }
+    if (latest && !latest.added && !latest.updated) {
+      notify("未新增或更新样本，已保留原有数据。可调整关键词后重试", "warning");
+      return false;
+    }
     notify(
       latest
-        ? `采集完成：获取 ${latest.fetched} 条，新增 ${latest.added} 条`
+        ? "采集完成，新增 " + latest.added + " 条，更新 " + (latest.updated || 0) + " 件商品"
         : "采集完成",
-      latest && !latest.added ? "warning" : "success",
     );
     return true;
   } catch (error) {
@@ -8409,8 +8617,7 @@ async function scanCompetitors(): Promise<boolean> {
   }
 }
 async function analyzeCompetitors(): Promise<boolean> {
-  if (!project.value || competitorScanning.value || competitorAnalyzing.value)
-    return false;
+  if (!project.value || competitorScanning.value || competitorAnalyzing.value) return false;
   const projectId = project.value.project_id;
   const context = projectContext;
   competitorAnalyzing.value = true;
@@ -8418,16 +8625,25 @@ async function analyzeCompetitors(): Promise<boolean> {
     const response = await pharmaTranslatorApi.analyzeCompetitors(projectId, {
       our_price: competitorOurPrice.value.trim() || undefined,
     });
-    if (context !== projectContext || project.value?.project_id !== projectId)
+    if (context !== projectContext || project.value?.project_id !== projectId) return false;
+    if (response.data.data.competitor?.analysis_preserved) {
+      notify("本次未取得可核实的新缺口，保留现有报告和勾选。可直接重新分析。", "info");
       return false;
+    }
     project.value = normalizeProject(response.data.data);
+    if (project.value.competitor?.analysis_stale) {
+      notify("补采结果已保存，报告尚未更新，请重新分析", "warning");
+      return false;
+    }
     // 竞品扫描生成后自动勾选：缺口按建议优先级全选，用户原话全选
-    selectGaps("all");
+    const localReview = competitorAnalysis.value?.local_review;
+    prepareGapSelection(competitorGaps.value);
     competitorVoiceImports.value =
       competitorAnalysis.value?.user_voices.map((v) => v.item_id) || [];
-    notify("竞品分析完成，请核对内容缺口地图并选定 P0/P1 蓝海切口");
+    notify(localReview ? "已按真实样本统计，请复核预选切口。" : "竞品分析完成，请核对预选的 P0/P1 蓝海切口");
     await nextTick();
-    scrollToAnchor("competitor-market-group");
+    if (!competitorPreviewId.value && activeStep.value === 4 && isCurrentProject(projectId, context))
+      scrollToAnchor("competitor-market-group");
     return true;
   } catch (error) {
     if (context === projectContext) notify(extractError(error), "error");
@@ -8436,24 +8652,36 @@ async function analyzeCompetitors(): Promise<boolean> {
     if (context === projectContext) competitorAnalyzing.value = false;
   }
 }
-async function runCompetitorAutoFlow() {
-  if (competitorAutoRunning.value || readOnly.value || currentStep.value !== 4)
+async function runCompetitorAutoFlow(supplement = false, ecommerceOnly = false) {
+  if (
+    !project.value ||
+    competitorAutoRunning.value ||
+    readOnly.value ||
+    currentStep.value !== 4
+  )
     return;
+  const projectId = project.value.project_id;
+  const context = projectContext;
   competitorAutoRunning.value = true;
   try {
-    const scanned = await scanCompetitors();
-    if (scanned) await analyzeCompetitors();
+    const scanned = await scanCompetitors(supplement, ecommerceOnly);
+    if (scanned && isCurrentProject(projectId, context)) {
+      const analyzed = await analyzeCompetitors();
+      if (analyzed && isCurrentProject(projectId, context))
+        competitorSupplementPrepared.value = false;
+    }
   } finally {
-    competitorAutoRunning.value = false;
+    if (context === projectContext) competitorAutoRunning.value = false;
   }
 }
 function handleCompetitorScan() {
-  if (competitorAutoRun.value) void runCompetitorAutoFlow();
-  else void scanCompetitors();
+  if (competitorAutoRunning.value) return;
+  if (competitorAutoRun.value) void runCompetitorAutoFlow(!!competitor.value?.items?.length);
+  else void scanCompetitors(competitorSupplementPrepared.value);
 }
 function confirmCompetitor() {
   if (!canConfirmCompetitor.value)
-    return notify("请至少选定一个蓝海切口并设置 P0/P1 优先级", "warning");
+    return notify("请至少勾选一个 P0 先行切口，并为其余已选切口设置优先级", "warning");
   return runAction(
     "confirm_competitor",
     {
@@ -8471,11 +8699,106 @@ function confirmCompetitor() {
           response: response.trim(),
         })),
     },
-    "竞品地图与蓝海切口已确认，场景候选已生成",
+    "竞品地图与蓝海切口已确认，进入场景生成",
   );
-  if (activeStep.value === 4) {
-    nextTick(() => scrollToAnchor("scene-step"));
+}
+async function generateSceneCandidates() {
+  if (!project.value || readOnly.value || currentStep.value !== 5 || sceneGenerating.value) return;
+  if (!scenePrerequisites.value.ready) return notify(scenePrerequisites.value.reason, "warning");
+  const projectId = project.value.project_id;
+  const context = projectContext;
+  const previousSceneDrafts = new Map();
+  sceneCandidates.value.forEach((scene) => {
+    const draft = { selected: scene.selected, priority: scene.priority, note: scene.note || "" };
+    if (scene.scene_id) previousSceneDrafts.set(scene.scene_id, draft);
+    previousSceneDrafts.set(scene.title || scene.name || scene.scene_id, draft);
+  });
+  sceneGenerating.value = true;
+  try {
+    const response = await pharmaTranslatorApi.generateScenes(projectId);
+    if (!isCurrentProject(projectId, context)) return;
+    project.value = normalizeProject(response.data.data);
+    // 重新生成会清除旧确认凭证，按稳定编号或同名候选保留选择和批注。
+    let restoredDraft = false;
+    sceneCandidates.value.forEach((scene) => {
+      const draft = previousSceneDrafts.get(scene.scene_id) || previousSceneDrafts.get(scene.title || scene.name || scene.scene_id);
+      if (!draft || scene.status === "confirmed") return;
+      scene.selected = draft.selected;
+      scene.priority = draft.priority;
+      scene.note = draft.note;
+      restoredDraft = true;
+    });
+    if (!restoredDraft && !sceneCandidates.value.some((scene) => scene.status === "confirmed")) {
+      selectRecommendedScenes();
+    }
+    notify(`已生成 ${sceneCandidates.value.length} 个场景候选，请勾选重点场景`, "success");
+    await nextTick();
+    scrollToAnchor("scene-step");
+  } catch (error) {
+    if (isCurrentProject(projectId, context)) notify(extractError(error), "error");
+  } finally {
+    if (context === projectContext) sceneGenerating.value = false;
   }
+}
+function selectRecommendedScenes() {
+  const ranked = sceneCandidates.value.filter((scene) => sceneVoiceCount(scene) >= 6 && verifiedSceneClaims(scene).length).sort(
+    (a, b) => (a.priority || "P2").localeCompare(b.priority || "P2") || (b.confidence || 0) - (a.confidence || 0),
+  );
+  const recommended = new Set(ranked.slice(0, 3).map((scene) => scene.scene_id));
+  sceneCandidates.value.forEach((scene) => {
+    scene.selected = recommended.has(scene.scene_id);
+    if (!scene.priority) scene.priority = recommended.has(scene.scene_id) ? "P0" : "P1";
+  });
+}
+function confirmScenes() {
+  if (selectedSceneCount.value < MIN_SELECTED_SCENES || selectedSceneCount.value > MAX_SELECTED_SCENES)
+    return notify(`请选择 ${MIN_SELECTED_SCENES}—${MAX_SELECTED_SCENES} 个重点场景`, "warning");
+  if (!sceneReviewerName.value.trim())
+    return notify("请填写市场部或品牌经理确认人", "warning");
+  if (!sceneReviewSignerReady.value)
+    return notify("请完成场景翻译人工确认清单", "warning");
+  if (!sceneReviewComment.value.trim())
+    return notify("请填写确认批注，记录强打、弱打、删除或返工原因", "warning");
+  if (sceneCandidates.value.some((scene) => scene.selected && !verifiedSceneClaims(scene).length))
+    return notify("存在未关联强证据或弱证据卖点的场景，不能确认", "warning");
+  if (sceneCandidates.value.some((scene) => scene.selected && sceneVoiceCount(scene) < 6))
+    return notify("每个重点场景必须保留 6 条不同且可追溯的真实评论锚点", "warning");
+  return runAction(
+    "confirm_scenes",
+    {
+      reviewer_name: sceneReviewerName.value.trim(),
+      reviewer_role: sceneReviewerRole.value,
+      review_checks: [...sceneReviewChecks.value],
+      scenes: sceneCandidates.value.map((scene) => ({
+        scene_id: scene.scene_id,
+        selected: scene.selected,
+        priority: scene.priority,
+        note: scene.note || "",
+      })),
+    },
+    "重点场景已确认，进入合规过滤",
+    sceneReviewComment.value.trim(),
+  );
+}
+function requestSceneRework() {
+  if (!sceneReworkReason.value || !sceneReviewComment.value.trim())
+    return notify("请选择返工原因并填写批注", "warning");
+  return runAction(
+    "request_scene_rework",
+    {
+      reviewer_name: sceneReviewerName.value.trim(),
+      reviewer_role: sceneReviewerRole.value,
+      reason: sceneReworkReason.value,
+      scenes: sceneCandidates.value.map((scene) => ({
+        scene_id: scene.scene_id,
+        selected: scene.selected,
+        priority: scene.priority,
+        note: scene.note || "",
+      })),
+    },
+    "已提交场景返工申请，请重新生成或调整翻译维度",
+    sceneReviewComment.value.trim(),
+  );
 }
 function confirmKeywords() {
   if (!selectedKeywordCount.value)
@@ -8496,8 +8819,14 @@ function confirmEvidence() {
   );
 }
 async function generateContentBatch() {
-  if (!project.value || batchGenerating.value || !batchChannels.value.length)
-    return;
+  if (
+    !project.value ||
+    readOnly.value ||
+    currentStep.value !== 9 ||
+    actionLoading.value ||
+    batchGenerating.value ||
+    !batchChannels.value.length
+  ) return;
   const projectId = project.value.project_id;
   const context = projectContext;
   batchGenerating.value = true;
@@ -8529,6 +8858,7 @@ async function generateContentBatch() {
         return;
       try {
         const latest = await pharmaTranslatorApi.get(projectId);
+        if (!isCurrentProject(projectId, context)) return;
         const generatedAt = latest.data.data.content_batch?.generated_at || "";
         if (generatedAt && generatedAt !== previousGeneratedAt) {
           project.value = normalizeProject(latest.data.data);
@@ -8946,10 +9276,25 @@ async function selectAllBatchChecklist() {
   await nextTick();
   scrollToAnchor("kb-review-section");
 }
-async function pollReviewProgress(projectId: string) {
+const reviewProgressRequests = new Set<string>();
+async function pollReviewProgress(projectId: string, context: number) {
+  const version = reviewProgressVersion;
+  const requestKey = `${context}:${version}`;
+  if (
+    !isCurrentProject(projectId, context) ||
+    !complianceReviewing.value ||
+    reviewProgressRequests.has(requestKey)
+  )
+    return;
+  reviewProgressRequests.add(requestKey);
   try {
     const response = await pharmaTranslatorApi.complianceReviewProgress(projectId);
-    if (project.value?.project_id !== projectId || !complianceReviewing.value) return;
+    if (
+      !isCurrentProject(projectId, context) ||
+      !complianceReviewing.value ||
+      version !== reviewProgressVersion
+    )
+      return;
     reviewProgress.value = response.data.data;
     await nextTick();
     document
@@ -8957,17 +9302,27 @@ async function pollReviewProgress(projectId: string) {
       .forEach((el) => (el.scrollTop = el.scrollHeight));
   } catch {
     // 进度轮询失败不影响复核本身
+  } finally {
+    reviewProgressRequests.delete(requestKey);
   }
 }
 async function runComplianceReview() {
-  if (!project.value || complianceReviewing.value) return;
+  if (
+    !project.value ||
+    complianceReviewing.value ||
+    openingProjectId.value ||
+    analyzing.value
+  )
+    return;
   const projectId = project.value.project_id;
+  const context = projectContext;
+  reviewProgressVersion += 1;
   complianceReviewing.value = true;
   reviewProgress.value = null;
   clearInterval(reviewTimer);
-  void pollReviewProgress(projectId);
+  void pollReviewProgress(projectId, context);
   reviewTimer = window.setInterval(() => {
-    void pollReviewProgress(projectId);
+    void pollReviewProgress(projectId, context);
   }, 1500);
   try {
     const kbNames = complianceKbIds.value.map(
@@ -8977,35 +9332,46 @@ async function runComplianceReview() {
       kbIds: complianceKbIds.value,
       kbNames,
     });
-    if (project.value?.project_id !== projectId) return;
+    if (!isCurrentProject(projectId, context)) return;
     project.value = normalizeProject(response.data.data);
     notify("知识库检索与模型复核完成，请逐条批注新增风险");
   } catch (error) {
-    notify(extractError(error), "error");
+    if (isCurrentProject(projectId, context)) notify(extractError(error), "error");
   } finally {
-    clearInterval(reviewTimer);
-    complianceReviewing.value = false;
+    if (context === projectContext) {
+      clearInterval(reviewTimer);
+      complianceReviewing.value = false;
+    }
   }
 }
 async function answerComplianceTicket(ticketId: string) {
-  if (!project.value || ticketSubmitting.value) return;
+  if (
+    !project.value ||
+    ticketSubmitting.value ||
+    openingProjectId.value ||
+    analyzing.value
+  )
+    return;
+  const projectId = project.value.project_id;
+  const context = projectContext;
   const draft = ticketAnswerDraft(ticketId);
   if (!draft.answer.trim() || !draft.expertName.trim())
     return notify("请填写专家答复和答复专家", "warning");
   ticketSubmitting.value = true;
   try {
     const response = await pharmaTranslatorApi.answerComplianceTicket(
-      project.value.project_id,
+      projectId,
       ticketId,
       { answer: draft.answer.trim(), expertName: draft.expertName.trim() },
     );
+    if (!isCurrentProject(projectId, context)) return;
     project.value = normalizeProject(response.data.data);
     delete ticketAnswerDrafts.value[ticketId];
     notify("专家答复已登记");
   } catch (error) {
-    notify(extractError(error), "error");
+    if (isCurrentProject(projectId, context)) notify(extractError(error), "error");
   } finally {
-    ticketSubmitting.value = false;
+    if (context === projectContext) ticketSubmitting.value = false;
   }
 }
 function reviewDraft(riskId: string) {
@@ -9119,8 +9485,16 @@ function filterDisposalDraft(disposalId: string) {
   return filterDisposalDrafts.value[disposalId];
 }
 async function runComplianceFilter() {
-  if (!project.value || filterRunning.value || !canEditFilter.value) return;
+  if (
+    !project.value ||
+    filterRunning.value ||
+    !canEditFilter.value ||
+    openingProjectId.value ||
+    analyzing.value
+  )
+    return;
   const projectId = project.value.project_id;
+  const context = projectContext;
   filterRunning.value = true;
   try {
     const kbNames = filterKbIds.value.map(
@@ -9132,16 +9506,16 @@ async function runComplianceFilter() {
       ai_search: filterAiSearch.value,
       inventory: filterInventoryPayload(),
     });
-    if (project.value?.project_id !== projectId) return;
+    if (!isCurrentProject(projectId, context)) return;
     forceFilterInventorySync = true;
     project.value = normalizeProject(response.data.data);
     selectComplianceFilterChecks();
     notify("合规过滤完成，确认内容已自动勾选，请逐条复核谨慎/替换项并确认存量处置清单");
     nextTick(() => scrollToAnchor("filter-adopt-all"));
   } catch (error) {
-    notify(extractError(error), "error");
+    if (isCurrentProject(projectId, context)) notify(extractError(error), "error");
   } finally {
-    filterRunning.value = false;
+    if (context === projectContext) filterRunning.value = false;
   }
 }
 async function confirmComplianceFilter() {
@@ -9514,44 +9888,6 @@ function clearKeywordSelection() {
 function dimensionKey(item: PharmaDimension) {
   return item.dimension_id || item.dimension_code || item.code || "unknown";
 }
-function dimensionLabel(item: PharmaDimension) {
-  const code = dimensionKey(item);
-  if (code === "endorsement") return "批号";
-  return (
-    item.label ||
-    item.name ||
-    (
-      {
-        ingredients: "成分",
-        ingredient: "成分",
-        efficacy: "主治功能",
-        audience: "对症人群",
-        endorsement: "批号",
-        channels: "现有渠道",
-        brand_product: "品牌名和产品名",
-      } as Record<string, string>
-    )[code] ||
-    code
-  );
-}
-function dimensionIcon(code: string) {
-  return (
-    (
-      {
-        ingredients: "mdi-flask-outline",
-        ingredient: "mdi-flask-outline",
-        efficacy: "mdi-heart-pulse",
-        audience: "mdi-account-group-outline",
-        endorsement: "mdi-certificate-outline",
-        channels: "mdi-storefront-outline",
-        brand_product: "mdi-tag-outline",
-      } as Record<string, string>
-    )[code] || "mdi-card-text-outline"
-  );
-}
-function audienceText(value: string[] | string) {
-  return Array.isArray(value) ? value.join("、") : value;
-}
 function claimText(claim: PharmaClaim) {
   return claim.text || claim.claim_text || "未命名卖点";
 }
@@ -9573,7 +9909,7 @@ function claimTypeIcon(type?: string) {
         ingredients: "🧪",
         efficacy: "🎯",
         audience: "👥",
-        endorsement: "🏆",
+        endorsement: "📄",
       } as Record<string, string>
     )[type || ""] || ""
   );
@@ -9647,35 +9983,6 @@ function maskModelLabel(text?: string | null): string {
     result = next;
   }
   return result.replace(/ {2,}/g, " ").trim();
-}
-function auditAction(action: string) {
-  return (
-    (
-      {
-        analyze: "上传并执行识别抽取",
-        analyze_channels: "分析现有渠道（渠道资料）",
-        confirm: "人工确认字段与关键词",
-        confirm_profile: "确认产品档案",
-        confirm_dimensions: "确认多维拆解",
-        confirm_scenes: "确认场景",
-        scan_competitors: "竞品采集",
-        analyze_competitors: "竞品分析（AI 模型）",
-        confirm_competitor: "确认竞品地图与蓝海切口",
-        confirm_keywords: "确认搜索词",
-        confirm_evidence: "医学确认卖点证据",
-        generate_contents: "生成内容并扫描合规",
-        generate_content_batch: "批量内容生产（AI 模型）",
-        rework_content_channel: "分平台返工",
-        market_confirm: "市场确认",
-        compliance_confirm: "合规确认",
-        final_approve: "品牌终审",
-        rework: "返工",
-        terminate: "终止项目",
-        update_publish_status: "发布状态更新",
-        record_performance: "数据回传",
-      } as Record<string, string>
-    )[action] || action
-  );
 }
 function historyStatusLabel(item: PharmaProjectSummary) {
   const status = (item.workflow_status || item.status).toLowerCase();
@@ -9801,7 +10108,7 @@ function formatBytes(bytes: number) {
 .pharma-page::before {
   content: "";
   position: absolute;
-  inset: 0 -40px;
+  inset: 0;
   z-index: -1;
   pointer-events: none;
   background: radial-gradient(
@@ -10046,6 +10353,8 @@ function formatBytes(bytes: number) {
         .v-expansion-panel-title,
         .v-expansion-panel-title *,
         .v-tab,
+        .collection-filters .v-btn-toggle *,
+        .v-pagination[data-view-allowed] *,
         [data-view-allowed]
       )
   ) {
@@ -10611,60 +10920,13 @@ function formatBytes(bytes: number) {
   color: var(--pharma-muted);
   font-size: 11px;
 }
-.dimension-source-bar {
-  display: grid;
-  grid-template-columns: minmax(0, 2fr) minmax(0, 1fr);
-  gap: 12px;
-  margin-bottom: 12px;
-}
-.dimension-toolbar {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  gap: 12px;
-  margin-bottom: 12px;
-  padding: 10px 14px;
-  border: 1px solid var(--pharma-border);
-  border-radius: 12px;
-  background: #fbfcfe;
-}
-.dimension-progress {
-  color: var(--pharma-muted);
-  font-size: 12px;
-}
-.field-card-grid,
-.dimension-grid {
+.field-card-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 12px;
   align-items: start;
 }
-.dimension-card {
-  --dim-accent: var(--pharma-primary);
-  border-top: 3px solid var(--dim-accent);
-}
-.dimension-card[data-dimension="brand_product"] {
-  --dim-accent: #6366f1;
-}
-.dimension-card[data-dimension="efficacy"] {
-  --dim-accent: #0d9488;
-}
-.dimension-card[data-dimension="ingredients"],
-.dimension-card[data-dimension="ingredient"] {
-  --dim-accent: #3c96ca;
-}
-.dimension-card[data-dimension="endorsement"] {
-  --dim-accent: #d97706;
-}
-.dimension-card[data-dimension="audience"] {
-  --dim-accent: #0891b2;
-}
-.dimension-card[data-dimension="channels"] {
-  --dim-accent: #7c3aed;
-}
 .field-card,
-.dimension-card,
-.scene-card,
 .claim-card,
 .content-card {
   padding: 16px;
@@ -10673,8 +10935,6 @@ function formatBytes(bytes: number) {
   background: #fbfcfe;
 }
 .field-card-head,
-.dimension-card header,
-.scene-card header,
 .claim-card header,
 .content-card header {
   display: flex;
@@ -10715,79 +10975,8 @@ function formatBytes(bytes: number) {
 .step-actions.split {
   justify-content: space-between;
 }
-.dimension-card header {
-  justify-content: flex-start;
-  color: var(--dim-accent, var(--pharma-primary));
-  margin: -16px -16px 0;
-  padding: 11px 16px;
-  border-radius: 13px 13px 0 0;
-  background: color-mix(in srgb, var(--dim-accent, #3c96ca) 9%, #ffffff);
-}
-.dimension-card header strong {
-  font-size: 16px;
-  font-weight: 700;
-  letter-spacing: 0.5px;
-}
-.dimension-items {
-  display: grid;
-  gap: 10px;
-  margin-top: 14px;
-}
-.dimension-items div {
-  min-width: 0;
-  padding: 11px;
-  border-radius: 10px;
-  background: #f3f6fb;
-}
-.dimension-items p,
-.dimension-items small {
-  margin: 0;
-}
-.dimension-items p {
-  color: #1f2a44;
-  font-size: 14px;
-  font-weight: 600;
-  line-height: 1.6;
-  overflow-wrap: anywhere;
-  word-break: break-word;
-}
-.dimension-items small {
-  display: block;
-  margin-top: 5px;
-  color: var(--pharma-muted);
-  font-size: 12px;
-  line-height: 1.5;
-  overflow-wrap: anywhere;
-  word-break: break-word;
-}
 .ui-hidden {
   display: none !important;
-}
-.safety-panel {
-  margin-top: 22px;
-  padding: 18px;
-  border: 1px solid #f1d8dc;
-  border-top: 3px solid #f44336;
-  border-radius: 15px;
-  background: #fffafb;
-}
-.safety-grid {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 10px;
-  align-items: start;
-}
-.safety-grid article {
-  padding: 13px;
-  border-radius: 10px;
-  background: white;
-}
-.safety-grid p,
-.safety-grid small {
-  margin: 5px 0 0;
-}
-.safety-grid small {
-  color: var(--pharma-muted);
 }
 .channel-category-row {
   display: flex;
@@ -10797,285 +10986,52 @@ function formatBytes(bytes: number) {
 }
 .channels-panel .evidence-line {
   margin-top: 6px;
+  font-size: 13px;
+  color: var(--pharma-ink);
+  overflow-wrap: anywhere;
+}
+.channels-panel .evidence-line span {
+  white-space: normal;
+}
+.channels-panel .evidence-line small {
+  display: block;
+  color: var(--pharma-muted);
 }
 .channel-upload-row {
   display: flex;
+  flex-wrap: wrap;
   gap: 10px;
   align-items: center;
   margin-top: 12px;
 }
 .channel-upload-row :deep(.v-input) {
-  flex: 1 1 auto;
+  flex: 1 1 250px;
 }
 .channel-upload-row .v-btn {
   flex: 0 0 auto;
 }
-.scene-flow {
-  margin-bottom: 16px;
-  padding: 18px;
-  border: 1px solid var(--pharma-border, rgba(0, 0, 0, 0.08));
-  border-radius: 14px;
-  background: linear-gradient(180deg, #fbfcff 0%, #f6f8fd 100%);
-  box-shadow: 0 8px 24px rgba(32, 47, 86, 0.06);
-}
-.scene-flow h4 {
-  margin: 0 0 14px;
-  padding-left: 10px;
-  border-left: 4px solid var(--pharma-primary, #4f6bd8);
-  font-size: 18px;
-}
-.scene-flow-body {
-  display: grid;
-  grid-template-columns: minmax(220px, 1fr) 72px 3fr;
-  gap: 14px;
-  align-items: stretch;
-}
-.scene-flow-input {
-  padding: 14px;
-  border: 1px solid rgba(49, 89, 200, 0.16);
+.gap-preview {
   border-radius: 12px;
-  background: linear-gradient(
-    160deg,
-    rgba(49, 89, 200, 0.1),
-    rgba(49, 89, 200, 0.03)
-  );
-}
-.scene-flow-input > strong {
-  display: inline-block;
-  margin-bottom: 6px;
-  padding: 3px 10px;
-  border-radius: 999px;
-  background: var(--pharma-primary, #3159c8);
-  color: #fff;
-  font-size: 11px;
-  letter-spacing: 1px;
-}
-.scene-flow-input p {
-  max-height: 180px;
-  margin: 6px 0 12px;
-  overflow-y: auto;
-  font-size: 13px;
-  line-height: 1.7;
-  white-space: pre-line;
-}
-/* 维度小卡：仿统计图指标卡，左色条 + 标签 + 数值 */
-.scene-flow-input dl {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 8px;
-  margin: 6px 0 0;
-  font-size: 13px;
-}
-.flow-dim-card {
-  position: relative;
-  min-width: 0;
-  padding: 9px 10px 9px 14px;
-  border: 1px solid rgba(49, 89, 200, 0.14);
-  border-radius: 10px;
+  padding: 16px;
+  border: 1px solid var(--pharma-border);
   background: #fff;
-  box-shadow: 0 2px 8px rgba(32, 47, 86, 0.05);
-}
-.flow-dim-card::before {
-  position: absolute;
-  top: 8px;
-  bottom: 8px;
-  left: 0;
-  width: 4px;
-  border-radius: 4px;
-  background: linear-gradient(180deg, #4f6bd8, #8fa5ec);
-  content: "";
-}
-.flow-dim-card dt {
-  margin-bottom: 3px;
-  color: var(--pharma-muted);
-  font-size: 11px;
-  font-weight: 600;
-  letter-spacing: 1px;
-}
-.flow-dim-card dd {
-  margin: 0;
-  color: #1f2a44;
-  font-size: 12px;
-  font-weight: 600;
-  line-height: 1.5;
   overflow-wrap: anywhere;
 }
-.scene-flow-arrow {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  gap: 6px;
-  color: #8a6d1f;
-  font-weight: 700;
-  font-size: 12px;
-  letter-spacing: 2px;
+.gap-preview p {
+  margin: 6px 0;
 }
-.scene-flow-arrow .v-icon {
-  padding: 12px;
-  border-radius: 50%;
-  background: linear-gradient(150deg, #f0b429, #d98e04);
-  color: #fff;
-  box-shadow: 0 6px 16px rgba(217, 142, 4, 0.35);
-}
-.scene-persona-row {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 10px;
-  counter-reset: persona;
-}
-.scene-persona {
-  position: relative;
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  padding: 16px 12px 12px;
-  border: 1px solid rgba(184, 134, 11, 0.18);
-  border-radius: 12px;
-  background: #fff;
-  box-shadow: 0 2px 10px rgba(32, 47, 86, 0.05);
-  transition:
-    transform 0.18s ease,
-    box-shadow 0.18s ease;
-  counter-increment: persona;
-}
-.scene-persona::before {
-  position: absolute;
-  top: 0;
-  right: 0;
-  left: 0;
-  height: 4px;
-  border-radius: 12px 12px 0 0;
-  background: linear-gradient(90deg, #f0b429, #f6d365);
-  content: "";
-}
-.scene-persona::after {
-  position: absolute;
-  top: 10px;
-  right: 10px;
-  color: rgba(138, 109, 31, 0.4);
-  font-size: 11px;
-  font-weight: 700;
-  content: "TA " counter(persona, decimal-leading-zero);
-}
-.scene-persona:hover {
-  transform: translateY(-2px);
-  box-shadow: 0 8px 20px rgba(32, 47, 86, 0.12);
-}
-.scene-persona strong {
-  padding-right: 40px;
-  color: #8a6d1f;
-}
-.scene-persona p {
-  margin: 0;
-  font-size: 13px;
-}
-.scene-persona small {
-  color: var(--pharma-muted);
-}
-.scene-persona em {
-  font-style: normal;
-  color: #b8860b;
-  font-size: 13px;
-  font-weight: 600;
-}
-.scene-matrix {
-  margin-top: 14px;
-}
-.scene-matrix-head strong,
-.scene-matrix-head small {
-  display: block;
-}
-.scene-matrix-head small {
-  color: var(--pharma-muted);
-}
-.scene-grid {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 12px;
-}
-.scene-card.selected {
-  border-color: rgba(49, 89, 200, 0.5);
-  box-shadow: 0 8px 24px rgba(49, 89, 200, 0.08);
-}
-.scene-card header {
-  justify-content: flex-start;
-}
-.scene-card header strong,
-.scene-card header small {
-  display: block;
-}
-.scene-card header small {
-  color: var(--pharma-muted);
-}
-.scene-card dl {
-  display: grid;
-  grid-template-columns: 70px 1fr;
-  margin: 14px 0;
-  gap: 6px;
-  font-size: 12px;
-}
-.scene-card dt {
-  color: var(--pharma-muted);
-}
-.scene-card dd {
-  margin: 0;
-}
-.scene-card.deleted {
-  opacity: 0.45;
-}
-.scene-card.deleted header strong {
-  text-decoration: line-through;
-}
-.scope-note {
-  display: block;
-  color: var(--pharma-muted);
-  margin-top: 2px;
-}
-.monologue {
-  margin: 0;
-  padding: 6px 10px;
-  border-left: 3px solid rgba(49, 89, 200, 0.5);
-  background: rgba(49, 89, 200, 0.06);
-  border-radius: 4px;
-  font-style: italic;
-}
-.keywords-notice {
-  display: block;
-  color: var(--pharma-muted);
-  margin: 4px 0;
-}
-.linked-claims,
-.voice-anchor {
-  margin: 8px 0;
-  font-size: 12px;
-}
-.linked-label {
-  color: var(--pharma-muted);
-  display: block;
-  margin-bottom: 4px;
-}
-.voice-anchor ul {
-  margin: 0;
-  padding-left: 16px;
-}
-.voice-anchor li {
-  margin-bottom: 2px;
-}
-.voice-anchor li small {
-  color: var(--pharma-muted);
-}
-.scene-review {
-  display: grid;
-  grid-template-columns: auto 1fr;
-  gap: 10px;
-  align-items: center;
-  margin-top: 10px;
+.gap-preview summary {
+  cursor: pointer;
 }
 .competitor-form {
   display: grid;
   gap: 12px;
   margin-bottom: 14px;
+}
+.competitor-count-fields {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(220px, 1fr));
+  gap: 14px;
 }
 .competitor-report-head h4 {
   font-size: 1.15rem;
@@ -11275,6 +11231,596 @@ function formatBytes(bytes: number) {
 .competitor-section.sec-platform {
   --sec: 2, 136, 209;
 }
+.scene-step-panel {
+  --scene-ink: #17213b;
+  --scene-muted: #64708a;
+  --scene-line: #dce3f0;
+  color: var(--scene-ink);
+  min-width: 0;
+}
+.scene-step-panel > .step-intro {
+  margin-bottom: 22px;
+  padding: 0 0 18px 18px;
+  border-left: 3px solid #c58a11;
+  border-bottom: 1px solid var(--scene-line);
+}
+.scene-step-panel > .step-intro h3 {
+  color: var(--scene-ink);
+  font-size: 22px;
+}
+.scene-step-panel > .step-intro p {
+  max-width: 900px;
+  color: var(--scene-muted);
+  line-height: 1.75;
+}
+.scene-translation-board {
+  container: scene-translation / inline-size;
+  margin-bottom: 18px;
+  padding: 26px 24px 18px;
+  border: 1px solid #dfe5ef;
+  border-radius: 22px;
+  background: linear-gradient(145deg, #fbfcff, #f6f9fe);
+}
+.scene-translation-title {
+  margin: 0 0 24px;
+  padding-left: 16px;
+  border-left: 5px solid #3154c6;
+  color: var(--scene-ink);
+  font-size: clamp(19px, 1.5vw, 25px);
+  font-weight: 750;
+  line-height: 1.65;
+  overflow-wrap: anywhere;
+}
+.scene-translation-layout {
+  display: grid;
+  grid-template-columns: minmax(250px, 0.95fr) 68px minmax(0, 2.65fr);
+  gap: 16px;
+  align-items: stretch;
+}
+.scene-source-panel {
+  min-width: 0;
+  padding: 22px 18px;
+  border: 1px solid #cbd6f6;
+  border-radius: 18px;
+  background: linear-gradient(145deg, #e7ecfb, #f1f4fc);
+}
+.scene-input-label {
+  display: inline-block;
+  margin: 0;
+  padding: 7px 13px;
+  border-radius: 24px;
+  color: #fff;
+  background: #3154c6;
+  font-size: 15px;
+  font-weight: 700;
+  line-height: 1.5;
+}
+.scene-source-original {
+  max-height: 230px;
+  overflow: auto;
+  margin: 20px 0 24px;
+  color: var(--scene-ink);
+  font-size: 16px;
+  line-height: 1.9;
+  white-space: pre-line;
+  overflow-wrap: anywhere;
+}
+.scene-translation-bridge {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  color: #91711f;
+  font-size: 16px;
+  font-weight: 700;
+  letter-spacing: 1px;
+}
+.scene-translation-arrow {
+  display: grid;
+  width: 42px;
+  height: 42px;
+  place-items: center;
+  border-radius: 50%;
+  color: #fff;
+  background: linear-gradient(145deg, #f7bd2a, #dd9400);
+  box-shadow: 0 10px 24px #dca01f35;
+}
+.scene-translation-results {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 14px;
+  min-width: 0;
+}
+.scene-translation-card {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 450px;
+  padding: 22px 16px 18px;
+  border: 1px solid #eee0bb;
+  border-radius: 17px;
+  background: #fff;
+  box-shadow: 0 6px 20px #23325405;
+}
+.scene-translation-card::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 5px;
+  border-radius: 17px 17px 0 0;
+  background: linear-gradient(90deg, #efb321, #f9d767);
+}
+.scene-translation-card header {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.scene-translation-code {
+  align-self: flex-end;
+  color: #b5a577;
+  font-size: 13px;
+  letter-spacing: 1px;
+}
+.scene-translation-card h5 {
+  margin: 0;
+  color: #8e6d16;
+  font-size: 19px;
+  font-weight: 750;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+.scene-translation-audience {
+  margin: 7px 0 15px;
+  color: var(--scene-muted);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+.scene-translation-quote,
+.scene-translation-pending {
+  margin: 0;
+  padding: 0;
+  color: var(--scene-ink);
+  font-size: 16px;
+  line-height: 1.9;
+  white-space: pre-line;
+  overflow-wrap: anywhere;
+}
+.scene-translation-source {
+  margin: 9px 0 0;
+  color: #7c879b;
+  font-size: 11px;
+  line-height: 1.8;
+}
+.scene-translation-source a { color: #3154c6; white-space: nowrap; }
+.scene-translation-search {
+  margin: 18px 0 0;
+  color: #687794;
+  font-size: 15px;
+  line-height: 1.8;
+  overflow-wrap: anywhere;
+}
+.scene-translation-search > span {
+  display: block;
+  margin-bottom: 3px;
+}
+.scene-translation-hook {
+  margin: 18px 0 24px;
+  color: #9a710b;
+  font-size: 17px;
+  font-weight: 700;
+  line-height: 1.85;
+  overflow-wrap: anywhere;
+}
+.scene-translation-pending,
+.scene-translation-hook.is-pending { color: var(--scene-muted); font-weight: 400; }
+.scene-translation-detail {
+  display: inline-flex;
+  gap: 6px;
+  align-items: center;
+  align-self: flex-start;
+  margin-top: auto;
+  padding: 4px 0;
+  color: #8e6d16;
+  font-size: 12px;
+  text-align: left;
+}
+.scene-translation-detail:hover { color: #3154c6; text-decoration: underline; }
+.scene-translation-detail:focus-visible,
+.scene-translation-source a:focus-visible,
+.scene-source-original:focus-visible { outline: 2px solid #3154c6; outline-offset: 4px; border-radius: 3px; }
+.scene-sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+.scene-translation-empty {
+  grid-column: 1 / -1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  min-height: 320px;
+  padding: 32px;
+  border: 1px dashed #dac998;
+  border-radius: 17px;
+  background: #fffdf7;
+  color: #8e6d16;
+  text-align: center;
+}
+.scene-translation-empty h5 { margin: 0; font-size: 18px; }
+.scene-translation-empty p { max-width: 400px; margin: 0; color: var(--scene-muted); font-size: 14px; line-height: 1.8; }
+.scene-translation-caption,
+.scene-translation-method { margin: 16px 0 0; color: var(--scene-muted); font-size: 12px; line-height: 1.8; }
+.scene-translation-method summary { width: fit-content; cursor: pointer; color: #4f6292; }
+.scene-translation-method[open] { border-top: 1px solid var(--scene-line); padding-top: 14px; }
+@container scene-translation (max-width: 1000px) {
+  .scene-translation-layout { grid-template-columns: minmax(0, 1fr); gap: 18px; }
+  .scene-source-panel { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 22px; }
+  .scene-source-original { margin-bottom: 0; }
+  .scene-translation-bridge { flex-direction: row; gap: 14px; }
+  .scene-translation-arrow { width: 34px; height: 34px; transform: rotate(90deg); }
+  .scene-translation-card { min-height: 380px; }
+}
+@container scene-translation (max-width: 620px) {
+  .scene-source-panel { grid-template-columns: minmax(0, 1fr); }
+  .scene-translation-results { grid-template-columns: minmax(0, 1fr); }
+  .scene-translation-card { min-height: 0; padding: 20px; }
+  .scene-translation-card header { flex-direction: row-reverse; align-items: flex-start; justify-content: space-between; gap: 16px; }
+  .scene-translation-code { align-self: flex-start; flex-shrink: 0; margin-top: 4px; }
+  .scene-translation-detail { margin-top: 0; }
+}
+.scene-source-stats {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 18px;
+  margin-top: 16px;
+  color: var(--scene-muted);
+  font-size: 12px;
+}
+.scene-source-stats b {
+  color: #3159c8;
+  font-size: 17px;
+  margin-right: 3px;
+}
+.scene-translation-flow {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+  margin-top: 14px;
+  color: #44516c;
+  font-size: 12px;
+}
+.scene-translation-flow span {
+  padding: 7px 9px;
+  border: 1px solid #d6e0f7;
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.72);
+}
+.scene-translation-flow b {
+  display: inline-flex;
+  width: 20px;
+  height: 20px;
+  align-items: center;
+  justify-content: center;
+  margin-right: 4px;
+  border-radius: 50%;
+  color: #fff;
+  background: #3159c8;
+}
+.scene-dimension-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+  margin-top: 16px;
+}
+.scene-dimension-card {
+  position: relative;
+  min-width: 0;
+  padding: 15px 12px 15px 19px;
+  border: 1px solid #dfe6fa;
+  border-radius: 14px;
+  background: #fff;
+  min-height: 108px;
+  box-shadow: 0 4px 12px #293c7510;
+}
+.scene-dimension-card::before {
+  content: "";
+  position: absolute;
+  top: 12px;
+  bottom: 12px;
+  left: 0;
+  width: 5px;
+  border-radius: 5px;
+  background: linear-gradient(#5872dc, #94a6ed);
+}
+.scene-dimension-card span {
+  display: block;
+  color: #6c7a96;
+  font-size: 13px;
+  font-weight: 600;
+  margin-bottom: 7px;
+  overflow-wrap: anywhere;
+}
+.scene-dimension-card strong {
+  color: var(--scene-ink);
+  font-size: 14px;
+  line-height: 1.75;
+  overflow-wrap: anywhere;
+}
+.scene-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  margin: 16px 0;
+  padding: 13px 16px;
+  border: 1px solid #e4d4a6;
+  border-radius: 12px;
+  background: #fffaf0;
+}
+.scene-toolbar > div:first-child strong,
+.scene-toolbar > div:first-child small {
+  display: block;
+}
+.scene-toolbar > div:first-child small {
+  color: var(--scene-muted);
+  margin-top: 3px;
+}
+.scene-toolbar-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+.scene-priority-matrix {
+  margin: 18px 0;
+  padding: 16px;
+  border: 1px solid #e3e7f0;
+  border-radius: 12px;
+  background: #fff;
+}
+.scene-priority-matrix h4 { color: var(--scene-ink); font-size: 17px; }
+.scene-priority-matrix p { margin: 4px 0 12px; color: var(--scene-muted); font-size: 12px; }
+.scene-matrix-scroll { overflow-x: auto; }
+.scene-priority-matrix table { width: 100%; min-width: 650px; border-collapse: collapse; text-align: left; font-size: 12px; }
+.scene-priority-matrix th { color: #64718a; background: #f6f8fc; font-weight: 600; }
+.scene-priority-matrix th, .scene-priority-matrix td { padding: 10px 12px; border-bottom: 1px solid #edf0f5; }
+.scene-priority-matrix td:first-child { width: 50%; }
+.scene-priority-matrix button { text-align: left; color: #26324c; line-height: 1.6; }
+.scene-priority-matrix button:hover { color: #3159c8; text-decoration: underline; }
+.scene-priority-matrix small { color: #7e8aa0; margin-left: 5px; }
+.scene-seeding-preview { margin-top: 14px; padding: 12px; border-left: 3px solid #e8b733; background: #fffbef; border-radius: 0 8px 8px 0; }
+.scene-seeding-preview h5 { margin: 4px 0 8px; font-size: 13px; color: #8e6b11; }
+.scene-seeding-preview p { margin: 0; white-space: pre-line; font-size: 12px; line-height: 1.75; color: #35415c; }
+.scene-seeding-preview small { color: #7e8aa0; font-size: 11px; }
+.scene-talk-tracks { margin: 10px 0; padding-top: 8px; border-top: 1px solid #ecdfba; font-size: 12px; line-height: 1.6; }
+.scene-talk-tracks dt { margin-top: 6px; color: #8e6b11; font-weight: 700; }
+.scene-talk-tracks dd { margin: 2px 0 0; }
+.scene-product-context { display: grid; grid-template-columns: 78px minmax(0, 1fr); gap: 6px 10px; margin-top: 12px; font-size: 12px; }
+.scene-product-context span { color: #75819a; }
+.scene-product-context b { font-weight: 500; overflow-wrap: anywhere; }
+.scene-quote-section a { display: inline-block; margin-left: 7px; color: #3159c8; }
+.scene-candidate-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 16px;
+}
+.scene-candidate-card {
+  min-width: 0;
+  padding: 16px;
+  border: 1px solid var(--scene-line);
+  border-top: 4px solid #e8b733;
+  border-radius: 14px;
+  background: #fff;
+  box-shadow: 0 8px 22px rgba(31, 49, 92, 0.06);
+  transition: border-color 0.2s ease, box-shadow 0.2s ease, transform 0.2s ease;
+}
+.scene-candidate-card.selected {
+  border-color: #88a6ef;
+  border-top-color: #e8b733;
+  box-shadow: 0 10px 26px rgba(49, 89, 200, 0.13);
+  transform: translateY(-1px);
+}
+.scene-candidate-head {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+}
+.scene-candidate-title {
+  min-width: 0;
+  flex: 1;
+}
+.scene-candidate-title strong,
+.scene-candidate-title small {
+  display: block;
+}
+.scene-candidate-title strong {
+  color: var(--scene-ink);
+  font-size: 14px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+.scene-candidate-title small {
+  color: var(--scene-muted);
+  margin-top: 5px;
+}
+.scene-no {
+  display: inline-block;
+  color: #a47a14;
+  font-weight: 800;
+  font-size: 12px;
+  margin-right: 5px;
+}
+.scene-proof-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  margin: 12px 0 10px;
+  padding: 4px 8px;
+  border-radius: 999px;
+  background: #def7e7;
+  color: #167344;
+  font-size: 11px;
+  font-weight: 700;
+}
+.scene-proof-badge .v-chip {
+  margin-left: 3px;
+}
+.scene-evidence-warning {
+  grid-column: 1 / -1;
+}
+.scene-review-signoff {
+  display: grid;
+  gap: 14px;
+  margin-top: 20px;
+  padding: 18px 20px;
+  border: 1px solid #cbd8f3;
+  border-left: 4px solid #3159c8;
+  border-radius: 14px;
+  background: linear-gradient(115deg, rgba(49, 89, 200, 0.055), #fff 42%);
+}
+.scene-review-signoff-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+.scene-review-signoff-head h4 {
+  margin: 3px 0 5px;
+  color: var(--scene-ink);
+  font-size: 16px;
+}
+.scene-review-signoff-head p {
+  max-width: 900px;
+  margin: 0;
+  color: var(--scene-muted);
+  font-size: 12px;
+  line-height: 1.7;
+}
+.scene-review-checks {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 2px 16px;
+  padding: 10px 12px;
+  border: 1px solid #e0e7f5;
+  border-radius: 10px;
+  background: #f8faff;
+}
+.scene-review-signoff-fields {
+  display: grid;
+  grid-template-columns: minmax(160px, 0.7fr) minmax(160px, 0.7fr) minmax(280px, 1.6fr);
+  gap: 10px;
+  align-items: start;
+}
+.scene-rework-row {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 10px;
+}
+.scene-rework-row .v-select {
+  max-width: 360px;
+}
+.scene-candidate-details {
+  display: grid;
+  grid-template-columns: 70px minmax(0, 1fr);
+  column-gap: 10px;
+  row-gap: 7px;
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.6;
+}
+.scene-candidate-details dt {
+  color: #75819a;
+  font-weight: 700;
+}
+.scene-candidate-details dd {
+  margin: 0;
+  color: #26324c;
+  overflow-wrap: anywhere;
+}
+.scene-elements-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-top: 12px;
+  padding-top: 10px;
+  border-top: 1px dashed #dce3f0;
+  font-size: 11px;
+}
+.scene-elements-row span {
+  color: #75819a;
+  font-weight: 700;
+  margin-right: 3px;
+}
+.scene-elements-row b {
+  padding: 3px 7px;
+  border-radius: 999px;
+  background: #f3f6fb;
+  color: #44516c;
+  font-weight: 600;
+}
+.scene-monologue {
+  margin: 12px 0;
+  padding: 9px 12px;
+  border-left: 3px solid #91a9e8;
+  border-radius: 0 8px 8px 0;
+  background: #f5f7fd;
+  color: #33415f;
+  font-size: 13px;
+  line-height: 1.65;
+}
+.scene-quote-section {
+  margin-top: 12px;
+  padding-top: 10px;
+  border-top: 1px solid #edf0f6;
+}
+.scene-quote-section > strong {
+  display: block;
+  color: #8e6b11;
+  font-size: 12px;
+  margin-bottom: 4px;
+}
+.scene-quote-section ul {
+  margin: 0;
+  padding-left: 17px;
+}
+.scene-quote-section li {
+  margin: 5px 0;
+  color: #35415c;
+  font-size: 12px;
+  line-height: 1.55;
+}
+.scene-quote-section li small {
+  display: block;
+  color: #7e8aa0;
+}
+.scene-review-row {
+  display: grid;
+  grid-template-columns: auto minmax(130px, 1fr);
+  align-items: center;
+  gap: 8px;
+  margin-top: 12px;
+  padding-top: 10px;
+  border-top: 1px solid #edf0f6;
+}
+.scene-empty-state {
+  padding: 42px 18px;
+  border: 1px dashed #cbd5e8;
+  border-radius: 14px;
+  background: #fafcff;
+}
 .competitor-section h4 {
   display: flex;
   align-items: baseline;
@@ -11320,6 +11866,40 @@ function formatBytes(bytes: number) {
 }
 .competitor-list li strong {
   color: rgb(var(--sec));
+}
+.collection-filters,
+.price-overview {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+.collection-filters :deep(.v-btn-toggle) {
+  max-width: 100%;
+  overflow-x: auto;
+}
+.collection-filters :deep(.v-btn) {
+  padding-inline: 10px;
+  font-size: 13px;
+  letter-spacing: normal;
+}
+.price-overview span {
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+.price-overview strong {
+  display: block;
+  color: rgb(var(--sec));
+}
+.platform-output-group h5 {
+  margin: 12px 0 8px;
+  font-size: 14px;
+}
+.competitor-warnings summary {
+  cursor: pointer;
+  color: rgb(var(--v-theme-warning));
 }
 .platform-name {
   font-size: 15px;
@@ -11408,6 +11988,15 @@ function formatBytes(bytes: number) {
 .voice-pain {
   color: rgb(211, 47, 47);
 }
+.source-link {
+  color: rgb(var(--v-theme-primary));
+  cursor: pointer;
+  font: inherit;
+  text-align: left;
+  overflow-wrap: anywhere;
+}
+.source-link:hover, .source-link:focus-visible { text-decoration: underline; }
+.competitor-table .source-link { min-width: 4em; }
 .competitor-table th {
   color: rgb(var(--sec)) !important;
   font-weight: 700 !important;
@@ -11468,24 +12057,6 @@ function formatBytes(bytes: number) {
 }
 .competitor-bulk-bar .competitor-meta {
   margin-right: 0;
-}
-.scene-toolbar {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  margin: 14px 0 10px;
-}
-.scene-toolbar > div {
-  display: grid;
-  gap: 3px;
-}
-.scene-toolbar strong {
-  color: var(--pharma-ink);
-  font-size: 14px;
-}
-.scene-toolbar small {
-  color: var(--pharma-muted);
 }
 .tag-row {
   display: flex;
@@ -11755,13 +12326,29 @@ function formatBytes(bytes: number) {
   font-size: 14px;
   line-height: 1.65;
 }
-.batch-demo {
-  margin: 18px 0;
-  padding: 22px 0;
-  border-top: 1px solid rgba(62, 129, 118, 0.21);
-  border-bottom: 1px solid rgba(62, 129, 118, 0.21);
-  background: transparent;
-  box-shadow: none;
+.batch-demo-index {
+  margin: 0 0 18px;
+  padding: 0;
+  list-style: none;
+}
+.batch-demo-index li {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 0;
+  border-bottom: 1px solid rgba(35, 77, 99, 0.11);
+}
+.batch-demo-index strong,
+.batch-demo-index small {
+  display: block;
+}
+.batch-demo-index small {
+  color: var(--pharma-muted);
+  margin: 4px 0;
+}
+.batch-sample {
+  scroll-margin-top: 24px;
 }
 .batch-demo-body {
   max-width: 980px;
@@ -12133,9 +12720,42 @@ function formatBytes(bytes: number) {
   border: 1px solid #e2e8f0;
   border-radius: 10px;
 }
-.literature-summary h4 {
-  padding: 12px 14px 0;
+.evidence-guide { margin: 16px 0; color: #334155; }
+.evidence-guide small, .claim-text-cell small, .literature-summary-table td > small {
+  color: #64748b;
+  font-size: 12px;
 }
+.evidence-rules {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+  margin: 8px 0;
+}
+.evidence-rules > div {
+  border-radius: 8px;
+  padding: 10px 12px;
+  font-size: 13px;
+  line-height: 1.65;
+  background: #effaf4;
+}
+.evidence-rules > div:nth-child(2) { background: #fffaeb; }
+@media (max-width: 640px) {
+  .evidence-rules { grid-template-columns: 1fr; }
+}
+.evidence-rules b { display: block; margin-bottom: 3px; }
+.literature-results-head { display: grid; gap: 8px; padding: 12px 14px 2px; font-size: 13px; }
+.evidence-excerpts { margin-top: 6px; }
+.evidence-excerpts summary { cursor: pointer; color: #5145b8; }
+.evidence-excerpts select, .evidence-excerpts textarea {
+  width: 100%;
+  margin-top: 6px;
+  padding: 4px;
+  border: 1px solid #cbd5e1;
+  border-radius: 6px;
+}
+.evidence-excerpts > div, .evidence-excerpts p { margin-top: 6px; }
+.evidence-excerpts a, .evidence-excerpts small { display: block; }
+.claim-no-cell input { display: block; margin-top: 8px; width: 16px; height: 16px; }
 .literature-summary-table {
   width: 100%;
   min-width: 880px;
@@ -12156,7 +12776,36 @@ function formatBytes(bytes: number) {
   word-break: break-word;
   overflow-wrap: anywhere;
 }
-.literature-summary-table th {
+.literature-group-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 32px;
+  padding: 2px 6px;
+  border-radius: 6px;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.literature-group-toggle span {
+  color: rgb(var(--v-theme-primary));
+  font-size: 12px;
+  white-space: nowrap;
+}
+.literature-group-toggle:hover { background: #e0e7ff; }
+.literature-group-toggle:focus-visible { outline: 2px solid currentColor; }
+#literature-categories,
+.literature-summary-table th[scope="rowgroup"] {
+  scroll-margin-top: 88px;
+}
+.literature-summary-table th[scope="rowgroup"] {
+  font-size: 14px;
+  font-weight: 600;
+  color: #373080;
+  background: #eef2ff;
+}
+.literature-summary-table thead th {
   position: sticky;
   top: 0;
   z-index: 1;
@@ -12168,7 +12817,7 @@ function formatBytes(bytes: number) {
 .literature-summary-table .col-no { width: 64px; }
 .literature-summary-table .col-claim { width: 20%; }
 .literature-summary-table .col-source { width: auto; }
-.literature-summary-table .col-level { width: 104px; }
+.literature-summary-table .col-level { width: 122px; }
 .literature-summary-table .col-note { width: 22%; }
 .literature-summary-table td.nowrap {
   white-space: nowrap;
@@ -12377,18 +13026,6 @@ function formatBytes(bytes: number) {
   padding-left: 18px;
   font-size: 12px;
   color: #5f6368;
-}
-.unusable-box {
-  margin-top: 16px;
-  padding: 14px;
-  border: 1px dashed #d98b8b;
-  border-radius: 12px;
-  background: #fdf5f5;
-}
-.unusable-box h4 {
-  margin: 0 0 10px;
-  font-size: 15px;
-  color: #b3261e;
 }
 .unusable-item {
   display: flex;
@@ -12963,63 +13600,6 @@ function formatBytes(bytes: number) {
   font-size: 13px;
   font-weight: 700;
 }
-.source-audit-panels {
-  margin-top: 24px;
-  border: 1px solid var(--pharma-border);
-  border-radius: 14px;
-  overflow: hidden;
-}
-.ocr-pages {
-  display: grid;
-  gap: 14px;
-}
-.ocr-pages article {
-  border: 1px solid var(--pharma-border);
-  border-radius: 14px;
-  overflow: hidden;
-}
-.ocr-pages header {
-  display: flex;
-  justify-content: space-between;
-  padding: 11px 15px;
-  background: #f6f7fa;
-}
-.ocr-pages pre {
-  max-height: 420px;
-  margin: 0;
-  padding: 18px;
-  overflow: auto;
-  white-space: pre-wrap;
-  word-break: break-word;
-  font:
-    13px/1.8 ui-monospace,
-    SFMono-Regular,
-    Consolas,
-    monospace;
-}
-.audit-list {
-  padding: 8px 4px;
-}
-.audit-item {
-  display: flex;
-  gap: 12px;
-  padding: 0 0 18px;
-}
-.audit-item > span {
-  display: grid;
-  width: 30px;
-  height: 30px;
-  place-items: center;
-  border-radius: 50%;
-  color: white;
-  background: var(--pharma-primary);
-}
-.audit-item p,
-.audit-item small {
-  margin: 4px 0 0;
-  color: var(--pharma-muted);
-  font-size: 12px;
-}
 .workflow-controls {
   display: flex;
   justify-content: space-between;
@@ -13132,9 +13712,6 @@ function formatBytes(bytes: number) {
   .hero-molecule {
     display: none;
   }
-  .scene-grid {
-    grid-template-columns: repeat(2, 1fr);
-  }
   .approval-grid {
     grid-template-columns: 1fr;
   }
@@ -13144,9 +13721,7 @@ function formatBytes(bytes: number) {
     grid-template-columns: 1fr;
   }
   .history-grid,
-  .field-card-grid,
-  .dimension-grid,
-  .safety-grid {
+  .field-card-grid {
     grid-template-columns: repeat(2, 1fr);
   }
   .result-toolbar,
@@ -13166,6 +13741,9 @@ function formatBytes(bytes: number) {
   }
 }
 @media (max-width: 650px) {
+  .competitor-count-fields {
+    grid-template-columns: 1fr;
+  }
   .pharma-page {
     padding: 14px 12px 36px;
   }
@@ -13205,9 +13783,6 @@ function formatBytes(bytes: number) {
   .workflow-strip,
   .form-grid,
   .field-card-grid,
-  .dimension-grid,
-  .safety-grid,
-  .scene-grid,
   .history-grid {
     grid-template-columns: 1fr;
   }
@@ -13280,10 +13855,13 @@ function formatBytes(bytes: number) {
   .batch-platform-head > span:first-child {
     margin-right: 0;
   }
-  .batch-sample,
-  .batch-demo {
+  .batch-sample {
     margin: 0;
     padding: 18px 0;
+  }
+  .batch-demo-index li {
+    align-items: flex-start;
+    flex-direction: column;
   }
   .batch-demo-body {
     padding: 8px 0 8px 13px;
@@ -13319,12 +13897,14 @@ function formatBytes(bytes: number) {
     padding-left: 0;
   }
   .competitor-step-panel,
-  .compliance-step-panel {
+  .compliance-step-panel,
+  .scene-step-panel {
     padding: 0 0 4px;
     border-radius: 0;
   }
   .competitor-step-panel > .step-intro,
-  .compliance-step-panel > .step-intro {
+  .compliance-step-panel > .step-intro,
+  .scene-step-panel > .step-intro {
     margin: 0 0 22px;
     padding: 0 0 16px 14px;
     border-radius: 0;
@@ -13335,12 +13915,44 @@ function formatBytes(bytes: number) {
   .compliance-sign-form {
     padding: 12px;
   }
+  .scene-candidate-grid {
+    grid-template-columns: 1fr;
+  }
+  .scene-translation-board { padding: 20px 14px 16px; border-radius: 18px; }
+  .scene-translation-title { padding-left: 12px; margin-bottom: 20px; font-size: 19px; }
+  .scene-source-panel { padding: 18px 14px; }
+  .scene-translation-flow,
+  .scene-review-checks,
+  .scene-review-signoff-fields,
+  .scene-review-row {
+    grid-template-columns: 1fr;
+  }
+  .scene-review-row .v-btn-toggle {
+    justify-self: start;
+  }
+  .scene-review-signoff-head,
+  .scene-rework-row {
+    align-items: stretch;
+    flex-direction: column;
+  }
+  .scene-rework-row .v-select {
+    max-width: none;
+  }
+  .scene-toolbar,
+  .scene-toolbar-actions {
+    align-items: stretch;
+  }
+  .scene-toolbar {
+    flex-direction: column;
+  }
+  .scene-toolbar-actions {
+    justify-content: flex-start;
+  }
 }
 /* 修复选择/文件框文字重影：VSelect 把选中值同时渲染在 .v-select__selection 和内部 input 的 value 里 */
 .upload-row :deep(.v-select .v-field__input > input[type="text"]),
 .literature-kb :deep(.v-select .v-field__input > input[type="text"]),
 .step-actions :deep(.v-select .v-field__input > input[type="text"]),
-.dimension-source-bar :deep(.v-select .v-field__input > input[type="text"]),
 .platform-picker :deep(.v-select .v-field__input > input[type="text"]),
 .workflow-controls :deep(.v-select .v-field__input > input[type="text"]) {
   opacity: 0;
