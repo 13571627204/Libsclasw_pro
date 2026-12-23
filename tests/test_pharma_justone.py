@@ -73,6 +73,62 @@ def _note(note_id, title, likes=0):
 
 
 @pytest.mark.asyncio
+async def test_social_recovers_search_detail_and_comment_without_duplicate_warnings(
+    monkeypatch,
+):
+    monkeypatch.setattr(pharma_competitor, "JUSTONE_RETRY_DELAY", 0)
+    counts = Counter()
+
+    def respond(platform, action, params):
+        key = (platform, action, params.get("page", 1))
+        counts[key] += 1
+        if action == "search" and params["page"] == 1:
+            return {"data": {"aweme_list": [_post("11", "夜间睡眠分享")],
+                             "has_more": 1, "search_id": "original"}}
+        if action == "search":
+            assert params["searchId"] == "original"
+            if counts[key] == 1:
+                raise httpx.ReadTimeout("private/request")
+            return {"data": {"aweme_list": [_post("12", "睡眠体验分享")], "has_more": 0}}
+        if counts[key] == 1:
+            raise CommerceApiError("采集服务连接中断", 502, retryable=True)
+        if action == "detail":
+            return {"data": {"aweme_detail": _post(params["videoId"], "睡眠详情")}}
+        return {"data": {"comments": [{"cid": "r" + params["awemeId"],
+                                        "text": "夜里经常醒来"}], "has_more": 0}}
+
+    rows, warnings = await collect_justone(
+        FakeJustOne(respond), ["douyin"], ["睡眠"], social_count=2
+    )
+    assert not warnings
+    assert counts["douyin", "search", 2] == 2
+    assert counts["douyin", "comments", 1] == counts["douyin", "detail", 1] == 3
+    assert {row["ref_id"] for row in rows if row["kind"] == "post"} == {"11", "12"}
+    assert {row["parent_ref"] for row in rows if row["kind"] == "comment"} == {"11", "12"}
+
+
+@pytest.mark.asyncio
+async def test_social_permissions_stop_retries_but_keep_other_platform(monkeypatch):
+    monkeypatch.setattr(pharma_competitor, "JUSTONE_RETRY_DELAY", 0)
+
+    def respond(platform, action, params):
+        if platform == "douyin":
+            raise CommerceApiError("接口权限不足", 502, upstream_code=600, retryable=True)
+        if action == "search":
+            return {"data": {"items": [_note("x1", "睡眠经验")], "has_more": 0}}
+        return {"data": {}}
+
+    api = FakeJustOne(respond)
+    rows, warnings = await collect_justone(
+        api, ["douyin", "xiaohongshu"], ["睡眠", "夜间"], social_count=1
+    )
+    assert sum(p == "douyin" for p, _, _ in api.calls) == 1
+    assert [row["platform"] for row in rows] == ["xiaohongshu"]
+    assert any("抖音实际采集 0 条" in warning for warning in warnings)
+    assert any("权限不足" in warning for warning in warnings)
+
+
+@pytest.mark.asyncio
 async def test_social_collection_uses_documented_pagination_and_separate_limits():
     def respond(platform, action, params):
         if action == "search" and platform == "douyin":

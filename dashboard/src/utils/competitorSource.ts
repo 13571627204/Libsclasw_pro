@@ -1,4 +1,6 @@
-import type { CompetitorGap, CompetitorItem } from "@/api/pharmaTranslator";
+import type {
+  CompetitorGap, CompetitorItem, CompetitorPlatform, CompetitorState,
+} from "@/api/pharmaTranslator";
 
 // 评论编号和原帖、商品编号不同。只在同平台的对应类型中查找。
 export function sourceContext(item: CompetitorItem, items: CompetitorItem[]) {
@@ -131,6 +133,56 @@ export function scanNotices(warnings: string[] = []) {
   return [...summary].map(([message, count]) =>
     count > 1 ? message + "（" + count + " 次）" : message,
   );
+}
+
+const scanPlatforms = [
+  ["douyin", "抖音"],
+  ["xiaohongshu", "小红书"],
+  ["taobao", "淘宝/天猫"],
+  ["jd", "京东"],
+] as const;
+
+export type ScanRetry = { platform: CompetitorPlatform; count: number };
+
+export function groupScanNotices(
+  warnings?: string[],
+  scan?: CompetitorState["scans"][number],
+) {
+  const notices = scanNotices(warnings);
+  const remaining = new Set(notices);
+  const groups: Array<{ title: string; details: string[]; retry?: ScanRetry }> = [];
+  for (const [platform, label] of scanPlatforms) {
+    const details = notices.filter((message) =>
+      platform === "taobao" ? /^(淘宝|天猫)/.test(message) : message.startsWith(label),
+    );
+    if (!details.length) continue;
+    details.forEach((message) => remaining.delete(message));
+    const social = platform === "douyin" || platform === "xiaohongshu";
+    const target = social ? scan?.social_count : scan?.ecommerce_count;
+    const actual = scan?.keyword_counts
+      ?.filter((row) => row.platform === platform)
+      .reduce((sum, row) => sum + row.count, 0);
+    const counted = scan?.mode === "justone" && scan.platforms.includes(platform)
+      && target && actual != null;
+    const status = [];
+    if (counted) status.push(actual + " / " + target + (social ? " 条" : " 件"));
+    if (details.some((message) => message.includes("已切换备用搜索")))
+      status.push("已切换备用搜索");
+    const missingDetails = details.some((message) => /详情|评论|销量|价格/.test(message));
+    if (missingDetails) status.push("部分详情或反馈缺失");
+    else if (details.some((message) => /搜索[（：]/.test(message) && !message.includes("备用搜索")))
+      status.push("部分搜索未完成");
+    // 社交补采会排除已保存帖子，电商则重新核对本批商品的报价、详情和评价。
+    const count = counted && (actual < target || (!social && missingDetails))
+      ? (social ? target - actual : target) : 0;
+    groups.push({
+      title: [label, ...status].join(" · "),
+      details,
+      retry: count > 0 ? { platform, count } : undefined,
+    });
+  }
+  for (const message of remaining) groups.push({ title: message, details: [] });
+  return groups;
 }
 
 // 保留模型排序作为同分时的优先顺序。仅预选，仍由用户确认。

@@ -55,13 +55,17 @@ frontend_dependencies_are_missing() {
 CREDENTIAL_RE='[Uu]sername|[Pp]assword'
 # Substring match on purpose: a stricter pattern would hide exception lines
 # like "ModuleNotFoundError: ..." that follow a Traceback header.
-BACKEND_ERROR_RE='[Ee]rror|[Ee]xception|Traceback|CRITICAL|ERROR'
+BACKEND_ERROR_RE='\[(ERRO|CRIT)\]|[Ee]rror|[Ee]xception|Traceback|CRITICAL|ERROR'
 BACKEND_LOG="$PROJECT_ROOT/logs/dev-backend.log"
 
 filter_backend_output() {
   local line
   while IFS= read -r line; do
     printf '%s\n' "$line" >>"$BACKEND_LOG"
+    # SDK debug traces include exception names even for normal cancellation.
+    if [[ "$line" == *'[DBUG]'* ]]; then
+      continue
+    fi
     if [[ "$line" =~ $CREDENTIAL_RE ]]; then
       printf '%b%s%b\n' "$GREEN" "$line" "$NC"
     elif [[ "$line" =~ $BACKEND_ERROR_RE ]]; then

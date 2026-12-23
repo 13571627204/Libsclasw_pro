@@ -1,3 +1,5 @@
+import json
+
 from astrbot.dashboard.services.pharma_translator_service import PharmaTranslatorService
 from tests.pharma_fixtures import _feedback_project
 
@@ -64,7 +66,9 @@ def test_reverse_lookup_supports_scene_content_and_keyword(tmp_path):
     service._write_project(project_dir, data)
     by_scene = service.find_scene_content_links("u", data["project_id"], scene_id="S01")
     assert [row["content_id"] for row in by_scene["contents"]] == ["c1"]
-    by_content = service.find_scene_content_links("u", data["project_id"], content_id="c1")
+    by_content = service.find_scene_content_links(
+        "u", data["project_id"], content_id="c1"
+    )
     assert by_content["scenes"][0]["scene_no"] == "S01"
     by_query = service.find_scene_content_links("u", data["project_id"], query="办公室")
     assert by_query["scenes"][0]["scene_id"] == "scene-1"
@@ -89,3 +93,53 @@ def test_dynamic_scene_generation_is_unique_and_uses_competitor_topics(tmp_path)
     assert len({row["scene_id"] for row in candidates}) == len(candidates)
     assert len({row["scene_fingerprint"] for row in candidates}) == len(candidates)
     assert any("办公室困扰" in row.get("heatmap_theme", "") for row in candidates)
+
+
+def test_batch_binds_claims_and_platform_copy_to_selected_scenes(tmp_path):
+    service = PharmaTranslatorService(tmp_path)
+    data = _feedback_project()
+    data["claims"].append(
+        dict(
+            data["claims"][0],
+            claim_id="F42",
+            claim_no="F42",
+            text="| 研究表格 | 临床研究 |",
+        )
+    )
+    data["scenes"] = service._build_scene_candidates(data)
+    service._confirm_scenes(data, {}, "operator")
+    channel = "小红书图文"
+    inputs = service._content_batch_inputs(data, [channel])
+    prompt = json.loads(inputs["prompt"])
+    assert [row["claim_no"] for row in prompt["verified_claims"]] == ["E"]
+    assert "研究表格" not in inputs["prompt"]
+    assert all(
+        scene["direct_feedback"] and scene["core_pain"]
+        for scene in prompt["selected_scenes"]
+    )
+    first, second = prompt["selected_scenes"][:2]
+    row = {
+        "claim_nos": ["E"],
+        "title": "孩子夜里又醒，家长最担心什么",
+        "body": "湿疹影响休息，咨询前可以先整理这些问题。",
+    }
+    results = service._validate_channel_contents(
+        data,
+        channel,
+        [
+            row,
+            dict(row, scene_id="fake"),
+            dict(row, scene_id=first["scene_id"], scene_no=second["scene_no"]),
+            dict(row, scene_no=first["scene_no"], claim_nos=["F42"]),
+            dict(row, scene_no=first["scene_no"]),
+            dict(row, title="换个标题", scene_no=second["scene_no"]),
+        ],
+        quota=5,
+        claims_by_no=inputs["claims_by_no"],
+    )
+    assert len(results) == 1
+    assert results[0]["scene_id"] == first["scene_id"]
+    data["contents"] = results
+    service._sync_scene_content_links(data)
+    assert results[0]["scene_refs"] == [first["scene_id"]]
+    assert sum(scene["content_count"] for scene in data["scenes"]) == 1

@@ -9,8 +9,13 @@ from collections.abc import AsyncGenerator
 from typing import Any, Literal
 
 import httpx
-from openai import AsyncAzureOpenAI, AsyncOpenAI
-from openai._exceptions import NotFoundError
+from openai import (
+    APIConnectionError,
+    APIStatusError,
+    APITimeoutError,
+    AsyncAzureOpenAI,
+    AsyncOpenAI,
+)
 from openai.lib.streaming.chat._completions import ChatCompletionStreamState
 from openai.types.chat.chat_completion import ChatCompletion
 from openai.types.chat.chat_completion_chunk import ChatCompletionChunk
@@ -361,9 +366,17 @@ class ProviderOpenAIOfficial(Provider):
 
     def __init__(self, provider_config, provider_settings) -> None:
         super().__init__(provider_config, provider_settings)
-        self.chosen_api_key = None
-        self.api_keys: list = super().get_keys()
-        self.chosen_api_key = self.api_keys[0] if len(self.api_keys) > 0 else None
+        keys = super().get_keys()
+        if isinstance(keys, str):
+            keys = [keys]
+        self.api_keys = [
+            key.strip() for key in keys if isinstance(key, str) and key.strip()
+        ]
+        if not self.api_keys:
+            if provider_config.get("provider") == "moonshot":
+                raise ValueError("请先在 Moonshot 提供商配置中填写 API Key。")
+            self.api_keys = [""]
+        self.chosen_api_key = self.api_keys[0]
         self.timeout = provider_config.get("timeout", 120)
         self.custom_headers = provider_config.get("custom_headers", {})
         if isinstance(self.timeout, str):
@@ -440,19 +453,30 @@ class ProviderOpenAIOfficial(Provider):
         extra_body.pop("think", None)
         extra_body["reasoning_effort"] = "none"
 
-    async def get_models(self):
+    async def get_models(self) -> list[str]:
         try:
-            models_str = []
             models = await retry_provider_request(
                 "OpenAI",
                 lambda: self.client.models.list(),
             )
-            models = sorted(models.data, key=lambda x: x.id)
-            for model in models:
-                models_str.append(model.id)
-            return models_str
-        except NotFoundError as e:
-            raise Exception(f"获取模型列表失败：{e}")
+        except APIStatusError as exc:
+            # 上游 401 表示提供商配置有误，不能让仪表盘当作登录失效处理。
+            hint = {
+                401: "提供商认证失败，请检查 API Key 是否有效且与 API 地址匹配。",
+                403: "提供商拒绝访问，请检查 API Key 的模型列表权限。",
+                404: "未找到模型列表接口，请检查 API 地址或手动添加模型。",
+                429: "请检查提供商额度或稍后重试。",
+            }.get(exc.status_code, "请检查提供商配置或稍后重试。")
+            raise ValueError(
+                f"获取模型列表失败（HTTP {exc.status_code}）：{hint}"
+            ) from exc
+        except (APITimeoutError, TimeoutError) as exc:
+            raise ValueError("获取模型列表超时，请检查网络或代理设置。") from exc
+        except (APIConnectionError, ConnectionError) as exc:
+            raise ValueError(
+                "无法连接模型提供商，请检查 API 地址、网络或代理设置。"
+            ) from exc
+        return sorted(model.id for model in models.data)
 
     @staticmethod
     def _sanitize_assistant_messages(payloads: dict) -> None:

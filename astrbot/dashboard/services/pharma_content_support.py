@@ -8,6 +8,7 @@ from collections.abc import Iterable
 from typing import Any
 
 from . import pharma_literature
+from .pharma_competitor import _parse_count
 from .pharma_competitor_scope import has_reply_text
 
 Row = dict[str, Any]
@@ -38,10 +39,17 @@ def is_feedback(item: Row) -> bool:
     )
 
 
+def like_count(row: Row) -> int:
+    try:
+        return max(0, _parse_count(row.get("likes")) or 0)
+    except (OverflowError, ValueError):
+        return 0
+
+
 def ranked_feedback(items: list[Row]) -> list[Row]:
     """同文跨平台转发只算一条，保留互动最高的原始记录及其出处。"""
     unique: dict[str, Row] = {}
-    for item in sorted(items, key=lambda row: row.get("likes") or 0, reverse=True):
+    for item in sorted(items, key=like_count, reverse=True):
         if is_feedback(item):
             unique.setdefault(key(item["text"]), item)
     return list(unique.values())
@@ -54,6 +62,7 @@ def parent_index(items: list[Row]) -> dict[tuple[str, str], str]:
         for item in items
         if item.get("kind") in {"post", "product", "page"}
         and item.get("ref_id")
+        and item.get("item_id")
         and item.get("platform")
     }
 
@@ -83,7 +92,8 @@ def restrictive_audience(claim: Row) -> bool:
     return bool(
         claim.get("claim_type") == "audience"
         and (
-            claim.get("source_field")
+            claim.get("restrictive_audience") is True
+            or claim.get("source_field")
             in {"contraindications", "precautions", "adverse_reactions"}
             or RESTRICTION.search(str(claim.get("text") or ""))
         )
@@ -190,8 +200,14 @@ def supporting_sources(claim: Row) -> dict[str, Row]:
     return sources
 
 
+_COPY_NOTICE = re.compile(
+    r"效果因个体差异而不同请仔细阅读说明书并在医师或药师指导下(?:购买和)?使用"
+    r"|(?:提醒)?(?:这是otc药品)?请按药品说明书或者在药师指导下购买和使用"
+)
+
+
 class UniqueCopy:
-    """在一次生成或指定渠道返工中共用，跳过同题、同文和只改开头的长稿。"""
+    """批次与返工共用。对照正文和纯口播，忽略镜头、时间轴与固定提示。"""
 
     def __init__(self) -> None:
         self.titles: set[str] = set()
@@ -199,30 +215,49 @@ class UniqueCopy:
         self.passages: list[set[str]] = []
 
     def accept(
-        self, title: str, body: str, *, common_passages: Iterable[str] = ()
+        self,
+        title: str,
+        body: str,
+        *,
+        common_passages: Iterable[str] = (),
+        segments: Iterable[Row] = (),
     ) -> bool:
         title = key(title)
-        body = re.sub(
-            r"效果因个体差异而不同请仔细阅读说明书并在医师或药师指导下(?:购买和)?使用$",
-            "",
-            key(body),
-        )
+        body = _COPY_NOTICE.sub("", key(body))
         if not title or not body or title in self.titles or body in self.bodies:
             return False
-        comparison = body
-        for passage in common_passages:
-            normalized = key(passage)
-            if normalized:
-                comparison = comparison.replace(normalized, "")
-        # 比较长文的连续四字片段，短句仅按规范化后的全文去重。
-        if len(comparison) >= 40:
-            parts = {comparison[i : i + 4] for i in range(len(comparison) - 3)}
-            if any(
-                2 * len(parts & previous) >= 0.9 * (len(parts) + len(previous))
-                for previous in self.passages
-            ):
+
+        # 视频可能把画面说明拼进正文，也可能另写一份摘要。口播与图文交叉比对。
+        script = "".join(str(part.get("text") or "") for part in segments)
+        script = _COPY_NOTICE.sub("", key(script))
+        copies = {body}
+        common = sorted({key(p) for p in common_passages if p}, key=len, reverse=True)
+        if script and script not in common:
+            copies.add(script)
+            if script in self.bodies:
                 return False
-            self.passages.append(parts)
+        candidates = []
+        for text in copies:
+            for passage in common:
+                text = text.replace(passage, "")
+            # 短提醒、事实原句仅做全文去重，避免相同注意事项挤掉不同场景。
+            if len(text) < 14:
+                continue
+            pairs = {text[i : i + 2] for i in range(len(text) - 1)}
+            for previous in self.passages:
+                overlap = len(pairs & previous)
+                smaller = min(len(pairs), len(previous))
+                # 二元组 Dice 相似度，兼顾仅添加开场、结尾的短稿。
+                if 2 * overlap >= 0.82 * (len(pairs) + len(previous)) or (
+                    smaller >= 12
+                    and overlap >= 0.92 * smaller
+                    and max(len(pairs), len(previous)) <= 2 * smaller
+                ):
+                    return False
+            candidates.append(pairs)
+
+        # 所有检查通过后再登记，避免被淘汰的稿件占用标题或配额。
+        self.passages.extend(candidates)
         self.titles.add(title)
-        self.bodies.add(body)
+        self.bodies.update(copies)
         return True

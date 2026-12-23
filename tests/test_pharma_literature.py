@@ -700,6 +700,15 @@ def test_unfinished_v2_upgrade_keeps_review(tmp_path):
     assert claim["evidence_level"] == "weak" and claim["adjust_reason"] == "范围待核实"
 
 
+@pytest.mark.parametrize(
+    ("configured", "expected"),
+    [("120", 120), (75, 75), (30, 30), (900, 120), (None, 45), (0, 45), ("bad", 45)],
+)
+def test_literature_batch_uses_bounded_provider_timeout(configured, expected):
+    provider = SimpleNamespace(provider_config={"timeout": configured})
+    assert PharmaTranslatorService._literature_batch_timeout(provider) == expected
+
+
 @pytest.mark.asyncio
 async def test_extract_splits_overflow_and_retains_all_original_sources(tmp_path):
     service = PharmaTranslatorService(tmp_path)

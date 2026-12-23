@@ -920,7 +920,6 @@ async def collect_justone(
         if taobao_v1 and platform == "taobao" and action == "search":
             action = "search_v1"
         key = (platform, action)
-        store = platform in commerce_platforms
         for attempt in range(2):
             try:
                 async with limits[platform], slots:
@@ -954,31 +953,31 @@ async def collect_justone(
                     taobao_v1 = True
                     warn_once("淘宝/天猫搜索暂时不可用（301），已切换备用搜索。")
                     return await query(platform, "search_v1", params, label)
+                if code in {302, 600}:
+                    unavailable.add(key)
                 transient = (
                     isinstance(exc, (TimeoutError, httpx.TransportError))
                     or getattr(exc, "retryable", False)
                     or code in {301, 500, 503}
                 )
                 if (
-                    store
-                    and transient
+                    transient
                     and not attempt
                     and not account_error
                     and retries_by_endpoint.get(key, 0) < JUSTONE_RETRY_LIMIT
                     and key not in unavailable
                     and deadline - loop.time() > JUSTONE_RETRY_DELAY + 1
                 ):
-                    # 淘宝搜索失败不能耗尽京东详情、评论等接口的重试额度。
+                    # 重试当前页（含原游标），释放并发名额后等待。各平台的搜索、
+                    # 详情、评论独立计数，避免一个故障接口耗尽其他接口的额度。
                     retries_by_endpoint[key] = retries_by_endpoint.get(key, 0) + 1
                     await asyncio.sleep(JUSTONE_RETRY_DELAY)
                     continue
-                if code in {302, 600}:
-                    unavailable.add(key)
                 if transient:
                     consecutive[key] = consecutive.get(key, 0) + 1
                     if consecutive[key] >= 2 and action in {"search", "search_v1"}:
                         unavailable.add(key)
-                if isinstance(exc, TimeoutError):
+                if isinstance(exc, (TimeoutError, httpx.TimeoutException)):
                     message = "请求超时"
                 elif code == 301:
                     message = "平台暂未返回数据"

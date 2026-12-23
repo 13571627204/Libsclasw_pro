@@ -11,12 +11,14 @@ from astrbot.api import logger, sp
 from astrbot.core.agent.run_context import ContextWrapper
 from astrbot.core.agent.tool import FunctionTool, ToolExecResult
 from astrbot.core.astr_agent_context import AstrAgentContext
+from astrbot.core.exceptions import KnowledgeBaseUploadError
 from astrbot.core.knowledge_base.kb_helper import KBHelper
 from astrbot.core.knowledge_base.models import (
     DEFAULT_CHUNK_OVERLAP,
     DEFAULT_CHUNK_SIZE,
     KBDocument,
 )
+from astrbot.core.knowledge_base.wiki import WIKI_IMPORT_MAX_INPUT_BYTES
 from astrbot.core.message.components import File, Reply
 from astrbot.core.message.message_event_result import MessageEventResult
 from astrbot.core.platform.astr_message_event import AstrMessageEvent
@@ -1334,7 +1336,7 @@ class KnowledgeBaseExportTool(FunctionTool[AstrAgentContext]):
 @dataclass
 class KnowledgeBaseImportAttachmentTool(FunctionTool[AstrAgentContext]):
     name: str = "astr_kb_import_attachment"
-    description: str = "从当前消息或引用消息的附件导入 Markdown 或 ZIP 到知识库。"
+    description: str = "从当前消息或引用消息导入带文本的 PDF、Markdown 或包含 Markdown 的 ZIP 到知识库。"
     parameters: dict = Field(
         default_factory=lambda: {
             "type": "object",
@@ -1356,7 +1358,8 @@ class KnowledgeBaseImportAttachmentTool(FunctionTool[AstrAgentContext]):
                 "overwrite": {
                     "type": "boolean",
                     "description": (
-                        "Replace pages with identical paths. Defaults to false; "
+                        "Replace Markdown pages with identical paths. PDFs are "
+                        "added as new documents. Defaults to false; "
                         "enable only when the user explicitly requests replacement."
                     ),
                     "default": False,
@@ -1412,13 +1415,11 @@ class KnowledgeBaseImportAttachmentTool(FunctionTool[AstrAgentContext]):
             str(attachment.name or "knowledge.zip").replace("\\", "/")
         ).name
         attachment_name = attachment_name or "knowledge.zip"
-        if Path(attachment_name).suffix.lower() not in {
-            ".md",
-            ".markdown",
-            ".mdx",
-            ".zip",
-        }:
-            return "error: Only Markdown files and ZIP archives are supported."
+        suffix = Path(attachment_name).suffix.lower()
+        if suffix not in {".md", ".markdown", ".mdx", ".zip", ".pdf"}:
+            return (
+                "error: Only PDF files, Markdown files and ZIP archives are supported."
+            )
 
         selector = str(kwargs.get("knowledge_base") or "").strip()
         kb_helper, error = await _resolve_target_knowledge_base(
@@ -1435,21 +1436,41 @@ class KnowledgeBaseImportAttachmentTool(FunctionTool[AstrAgentContext]):
         if not file_path or not Path(file_path).is_file():
             return "error: The attachment could not be downloaded to a local file."
 
-        target_path = (
-            None if Path(attachment_name).suffix.lower() == ".zip" else attachment_name
-        )
+        path = Path(file_path)
         try:
+            if suffix == ".pdf":
+                if path.stat().st_size > WIKI_IMPORT_MAX_INPUT_BYTES:
+                    return "error: PDF exceeds the knowledge base import size limit."
+                kb = kb_helper.kb
+                document = await kb_helper.upload_document(
+                    file_name=attachment_name,
+                    file_content=await asyncio.to_thread(path.read_bytes),
+                    file_type="pdf",
+                    chunk_size=kb.chunk_size
+                    if kb.chunk_size is not None
+                    else DEFAULT_CHUNK_SIZE,
+                    chunk_overlap=kb.chunk_overlap
+                    if kb.chunk_overlap is not None
+                    else DEFAULT_CHUNK_OVERLAP,
+                )
+                return (
+                    f"Imported PDF into {kb.kb_name} ({kb.kb_id}). "
+                    f"Path: {document.file_path}"
+                )
+            target_path = None if suffix == ".zip" else attachment_name
             result = await kb_helper.import_wiki_sources(
-                [(Path(file_path), target_path)],
+                [(path, target_path)],
                 overwrite=bool(kwargs.get("overwrite", False)),
             )
         except Exception as exc:
-            logger.error(
-                "Failed to import knowledge attachment %s: %s",
-                attachment_name,
-                exc,
-                exc_info=True,
-            )
+            # upload_document 已记录解析失败等可预期的错误。
+            if not isinstance(exc, KnowledgeBaseUploadError):
+                logger.error(
+                    "Failed to import knowledge attachment %s: %s",
+                    attachment_name,
+                    exc,
+                    exc_info=True,
+                )
             error_message = str(exc).strip() or "Unknown import error"
             for local_path in {file_path, str(Path(file_path).resolve())}:
                 if local_path:

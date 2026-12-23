@@ -3,6 +3,7 @@
 支持解析 PDF 文件中的文本和图片资源。
 """
 
+import asyncio
 import io
 
 from pypdf import PdfReader
@@ -31,6 +32,10 @@ class PDFParser(BaseParser):
             ParseResult: 包含文本和图片的解析结果
 
         """
+        return await asyncio.to_thread(self._parse_pdf, file_content)
+
+    @staticmethod
+    def _parse_pdf(file_content: bytes) -> ParseResult:
         pdf_file = io.BytesIO(file_content)
         reader = PdfReader(pdf_file)
 

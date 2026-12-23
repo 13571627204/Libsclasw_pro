@@ -1430,6 +1430,7 @@ class ProviderConfigService:
             raise ValueError(f"Provider source {source_id} not found")
 
         from astrbot.core.provider import Provider
+        from astrbot.core.provider.manager import ProviderManager
         from astrbot.core.provider.register import provider_cls_map
         from astrbot.core.utils.llm_metadata import LLM_METADATAS
 
@@ -1445,11 +1446,13 @@ class ProviderConfigService:
         if cls_type is None or not issubclass(cls_type, Provider):
             raise ValueError(f"Provider source {source_id} does not support model list")
 
-        inst = cls_type(source, {})
-        init_fn = getattr(inst, "initialize", None)
-        if callable(init_fn):
-            await run_maybe_async(init_fn)
+        # 与已加载的模型使用相同的密钥解析方式，保留配置中的环境变量引用。
+        config = ProviderManager.resolve_env_key_list(copy.deepcopy(source))
+        inst = cls_type(config, {})
         try:
+            init_fn = getattr(inst, "initialize", None)
+            if callable(init_fn):
+                await run_maybe_async(init_fn)
             models = await inst.get_models()
             models = models or []
             return {

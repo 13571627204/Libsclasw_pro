@@ -591,7 +591,8 @@ class ProviderManager:
             return copy.deepcopy(provider_config)
         return None
 
-    def _resolve_env_key_list(self, provider_config: dict) -> dict:
+    @staticmethod
+    def resolve_env_key_list(provider_config: dict) -> dict:
         keys = provider_config.get("key", [])
         if not isinstance(keys, list):
             return provider_config
@@ -623,7 +624,7 @@ class ProviderManager:
         provider_config = self._validated_provider_config(provider_config)
 
         if provider_config.get("provider_type", "") == "chat_completion":
-            provider_config = self._resolve_env_key_list(provider_config)
+            provider_config = self.resolve_env_key_list(provider_config)
 
         if not provider_config["enable"]:
             logger.info(f"Provider {provider_config['id']} is disabled, skipping")

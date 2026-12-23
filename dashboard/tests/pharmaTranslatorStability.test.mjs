@@ -23,16 +23,16 @@ const busyFlags = [
   'actionLoading', 'analyzing', 'channelsAnalyzing', 'literatureUploading',
   'literatureMatching', 'competitorScanning', 'competitorAnalyzing',
   'competitorAutoRunning', 'batchGenerating', 'topicsSaving', 'allImagesLoading',
-  'complianceReviewing', 'ticketSubmitting', 'filterRunning', 'sceneGenerating',
+  'ticketSubmitting', 'filterRunning', 'sceneGenerating',
 ];
 
 function harness(names, overrides = {}) {
   const notices = [];
   const normalized = [];
-  const clearedTimers = [];
-  const timers = [];
   const state = {
     projectContext: 1,
+    literatureEpoch: 0,
+    literatureStage: { value: "" },
     project: { value: { project_id: 'a', literature: { matched_at: 'before' } } },
     ...Object.fromEntries(busyFlags.map((name) => [name, { value: false }])),
     openingProjectId: { value: '' },
@@ -49,12 +49,7 @@ function harness(names, overrides = {}) {
     literatureLevelDrafts: { value: { draft: 'keep' } },
     literatureTier: { value: 'light' },
     selectedKbIds: { value: [] },
-    complianceKbIds: { value: [] },
     kbOptions: { value: [] },
-    reviewProgress: { value: null },
-    reviewProgressVersion: 0,
-    reviewProgressRequests: new Set(),
-    reviewTimer: undefined,
     filterKbIds: { value: [] },
     filterAiSearch: { value: true },
     canEditFilter: { value: true },
@@ -64,9 +59,6 @@ function harness(names, overrides = {}) {
     Date, Set, Promise,
     nextTick: (callback) => Promise.resolve().then(callback),
     setTimeout,
-    clearInterval: (id) => clearedTimers.push(id),
-    window: { setInterval: (callback) => { timers.push(callback); return timers.length; } },
-    document: { querySelectorAll: () => [] },
     notify: (...args) => notices.push(args),
     extractError: (error) => error.message,
     normalizeProject: (data) => { normalized.push(data); return data; },
@@ -76,10 +68,14 @@ function harness(names, overrides = {}) {
     scrollToAnchor() {},
     ticketAnswerDraft: () => ({ answer: 'Answer', expertName: 'Expert' }),
     pharmaTranslatorApi: {},
-    notices, normalized, clearedTimers, timers,
+    notices, normalized,
     ...overrides,
   };
-  const declarations = [...new Set(['resetProjectContext', 'isCurrentProject', ...names])]
+  const declarations = [...new Set([
+    'resetProjectContext', 'isCurrentProject', 'resetLiteratureActivity',
+    'applyLiteratureMatch', 'busyLiteratureOperation', 'literatureConnectionLost',
+    'followLiteratureOperation', ...names,
+  ])]
     .map((name) => { assert.ok(functions.has(name), name); return functions.get(name); });
   const { outputText } = ts.transpileModule(declarations.join('\n'), {
     compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
@@ -89,6 +85,45 @@ function harness(names, overrides = {}) {
   return state;
 }
 
+test('查看模式不覆盖 Vuetify 内部输入框的透明度', () => {
+  const rules = pageSource.match(/\.step-view-only[^{]+\{[^}]*\}/g) || [];
+  for (const rule of rules) {
+    const [selector, declarations] = rule.split('{');
+    if (/\b(?:input|textarea)\b/.test(selector)) {
+      assert.doesNotMatch(declarations, /(?:^|;)\s*opacity\s*:/);
+    }
+  }
+});
+
+test('上下滚动按钮随步骤边界显示，并定位到当前步骤而非历史项目', () => {
+  const bounds = { top: 0, bottom: 1800 };
+  const calls = [];
+  const state = harness(['updateResultScrollButtons', 'scrollToResultEdge'], {
+    resultSection: { value: {
+      getBoundingClientRect: () => bounds,
+      scrollIntoView: ({ block, behavior }) => calls.push([block, behavior]),
+    } },
+    window: { innerHeight: 800, matchMedia: () => ({ matches: false }) },
+    showBackToTop: { value: false },
+    showScrollToBottom: { value: false },
+  });
+  const visible = () => {
+    state.updateResultScrollButtons();
+    return [state.showBackToTop.value, state.showScrollToBottom.value];
+  };
+  assert.deepEqual(visible(), [false, true]);
+  Object.assign(bounds, { top: -400, bottom: 1400 });
+  assert.deepEqual(visible(), [true, true]);
+  state.scrollToResultEdge('end');
+  Object.assign(bounds, { top: -1000, bottom: 800.4 });
+  assert.deepEqual(visible(), [true, false]);
+  state.window.matchMedia = () => ({ matches: true });
+  state.scrollToResultEdge('start');
+  assert.deepEqual(calls, [['end', 'smooth'], ['start', 'auto']]);
+  Object.assign(bounds, { top: 0, bottom: 700 });
+  assert.deepEqual(visible(), [false, false]);
+});
+
 const operations = [
   ['analyzeChannels', 'analyzeChannels', 'channelsAnalyzing', []],
   ['uploadLiterature', 'uploadLiterature', 'literatureUploading', []],
@@ -96,7 +131,6 @@ const operations = [
   ['runLiteratureMatch', 'matchLiterature', 'literatureMatching', []],
   ['runComplianceFilter', 'runComplianceFilter', 'filterRunning', []],
   ['answerComplianceTicket', 'answerComplianceTicket', 'ticketSubmitting', ['ticket']],
-  ['runComplianceReview', 'runComplianceReview', 'complianceReviewing', []],
 ];
 
 for (const [name, apiMethod, flag, args] of operations) {
@@ -104,7 +138,6 @@ for (const [name, apiMethod, flag, args] of operations) {
     test(`${name} ignores stale ${outcome} after reopening the same project`, async () => {
       const pending = deferred();
       const state = harness([name], {
-        pollReviewProgress: async () => {},
         pharmaTranslatorApi: { [apiMethod]: () => pending.promise },
       });
       const task = state[name](...args);
@@ -113,8 +146,6 @@ for (const [name, apiMethod, flag, args] of operations) {
       const current = { project_id: 'a', marker: 'reopened' };
       state.project.value = current;
       state[flag].value = true;
-      state.reviewTimer = 99;
-      const cleared = state.clearedTimers.length;
       if (outcome === 'success') pending.resolve(envelope({ project_id: 'a', marker: 'stale' }));
       else pending.reject(new Error('Old request failed'));
       await task;
@@ -122,7 +153,6 @@ for (const [name, apiMethod, flag, args] of operations) {
       assert.equal(state.normalized.length, 0);
       assert.equal(state.notices.length, 0);
       assert.equal(state[flag].value, true);
-      assert.equal(state.clearedTimers.length, cleared);
       assert.ok(state.ticketAnswerDrafts.value.ticket);
     });
   }
@@ -130,7 +160,6 @@ for (const [name, apiMethod, flag, args] of operations) {
   test(`${name} still applies current-project results`, async () => {
     const expected = { project_id: 'a', marker: 'updated', literature: { matched_at: 'after' } };
     const state = harness([name], {
-      pollReviewProgress: async () => {},
       pharmaTranslatorApi: { [apiMethod]: async () => envelope(expected) },
     });
     await state[name](...args);
@@ -141,117 +170,204 @@ for (const [name, apiMethod, flag, args] of operations) {
   });
 }
 
-test('project context reset releases loading flags and clears review progress', () => {
+test('project context reset releases loading flags', () => {
   const state = harness([]);
   for (const name of busyFlags) state[name].value = true;
   state.imageLoading.value = 'content';
-  state.reviewProgress.value = { running: true };
-  state.reviewTimer = 7;
   assert.equal(state.resetProjectContext(), 2);
   for (const name of busyFlags) assert.equal(state[name].value, false, name);
   assert.equal(state.imageLoading.value, '');
-  assert.equal(state.reviewProgress.value, null);
-  assert.ok(state.clearedTimers.includes(7));
+});
+
+const matching = { kind: 'match', stage: '分析证据等级', started_at: 'start' };
+const uploading = { kind: 'upload', stage: '解析文献 1/2', started_at: 'start' };
+const matchedProject = {
+  project_id: 'a', workflow: { current_step: 3, version: 2 },
+  literature: { matched_at: 'after', kb_ids: [], tier: 'light' },
+};
+const busy = (operation) => ({
+  response: { status: 409, data: { data: { literature_operation: operation } } },
 });
 
 test('literature polling stops before fetching after switching projects', async () => {
   const callbacks = [];
   let fetches = 0;
-  const state = harness(['pollLiteratureMatch'], {
+  const state = harness([], {
     setTimeout: (callback) => callbacks.push(callback),
-    pharmaTranslatorApi: { get: async () => { fetches++; return envelope({}); } },
+    pharmaTranslatorApi: { literatureStatus: async () => { fetches++; return envelope({operation:null}); } },
   });
-  const task = state.pollLiteratureMatch('a', 'before', 1);
+  const task = state.followLiteratureOperation('a', 1, matching);
+  assert.equal(state.literatureMatching.value, true);
+  assert.equal(state.literatureStage.value, matching.stage);
   state.resetProjectContext();
   callbacks.shift()();
-  assert.equal(await task, null);
+  await task;
   assert.equal(fetches, 0);
   assert.equal(state.normalized.length, 0);
+  assert.equal(state.literatureStage.value, '');
 });
 
 test('literature polling discards a response received after a project switch', async () => {
   const pending = deferred();
-  const state = harness(['pollLiteratureMatch'], {
-    setTimeout: (callback) => callback(),
-    pharmaTranslatorApi: { get: () => pending.promise },
-  });
-  const task = state.pollLiteratureMatch('a', 'before', 1);
-  await Promise.resolve();
-  state.resetProjectContext();
-  pending.resolve(envelope({ project_id: 'a', literature: { matched_at: 'after' } }));
-  assert.equal(await task, null);
-  assert.equal(state.normalized.length, 0);
-});
-
-test('literature polling leaves drafts untouched until the matching result changes', async () => {
-  let fetches = 0;
-  const state = harness(['pollLiteratureMatch'], {
+  const requested = deferred();
+  const state = harness([], {
     setTimeout: (callback) => callback(),
     pharmaTranslatorApi: {
-      get: async () => envelope({ project_id: 'a', literature: { matched_at: ++fetches === 1 ? 'before' : 'after' } }),
+      literatureStatus: async () => envelope({operation:null}),
+      get: () => { requested.resolve(); return pending.promise; },
     },
   });
-  const result = await state.pollLiteratureMatch('a', 'before', 1);
-  assert.equal(fetches, 2);
-  assert.equal(result.literature.matched_at, 'after');
-  assert.equal(state.normalized.length, 1);
-});
-
-test('review progress polling permits only one pending request per project context', async () => {
-  const pending = deferred();
-  let calls = 0;
-  const state = harness(['pollReviewProgress'], {
-    complianceReviewing: { value: true },
-    pharmaTranslatorApi: { complianceReviewProgress: () => { calls++; return pending.promise; } },
-  });
-  const task = state.pollReviewProgress('a', 1);
-  await state.pollReviewProgress('a', 1);
-  assert.equal(calls, 1);
-  const expected = { running: true, logs: [] };
-  pending.resolve(envelope(expected));
+  const task = state.followLiteratureOperation('a', 1, matching);
+  await requested.promise;
+  state.resetProjectContext();
+  state.literatureUploading.value = true;
+  pending.resolve(envelope(matchedProject));
   await task;
-  assert.equal(state.reviewProgress.value, expected);
-  assert.equal(state.reviewProgressRequests.size, 0);
+  assert.equal(state.normalized.length, 0);
+  assert.equal(state.literatureUploading.value, true);
 });
 
-test('review progress polling can retry after a network failure', async () => {
-  let calls = 0;
-  const state = harness(['pollReviewProgress'], {
-    complianceReviewing: { value: true },
+test('interrupted long matches wait on status without re-posting or reading entire projects', async () => {
+  let checks = 0, posts = 0, projects = 0;
+  const state = harness(['runLiteratureMatch'], {
+    setTimeout: (callback) => callback(),
     pharmaTranslatorApi: {
-      complianceReviewProgress: async () => {
-        if (++calls === 1) throw new Error('Offline');
-        return envelope({ running: true });
+      matchLiterature: async () => { posts++; throw { response: {status:504} }; },
+      literatureStatus: async () => {
+        assert.equal(state.literatureMatching.value, true);
+        assert.equal(state.literatureLevelDrafts.value.draft, 'keep');
+        if (++checks === 2) throw { code:'ERR_NETWORK' };
+        return envelope({operation:checks < 70 ? matching : null});
+      },
+      get: async () => { projects++; return envelope(matchedProject); },
+    },
+  });
+  await state.runLiteratureMatch();
+  assert.deepEqual([posts, checks, projects], [1, 70, 1]);
+  assert.equal(state.project.value, matchedProject);
+  assert.equal(state.normalized.length, 1);
+  assert.equal(state.literatureMatching.value, false);
+  assert.equal(state.literatureLevelDrafts.value.draft, undefined);
+});
+
+test('upload collision retains pending files and follows existing match', async () => {
+  let posts = 0;
+  const state = harness(['uploadLiterature'], {
+    setTimeout: (callback) => callback(),
+    pharmaTranslatorApi: {
+      uploadLiterature: async () => { posts++; throw busy(matching); },
+      literatureStatus: async () => envelope({operation:null}),
+      get: async () => envelope(matchedProject),
+    },
+  });
+  await state.uploadLiterature();
+  assert.equal(posts, 1);
+  assert.equal(state.project.value, matchedProject);
+  assert.equal(state.literatureFiles.value[0].name, 'evidence.pdf');
+  assert.equal(state.literatureUploading.value, false);
+  assert.equal(state.literatureMatching.value, false);
+  assert.ok(state.notices.every(([,color]) => color !== 'error'));
+});
+
+test('match collision waits for upload and never signs or matches different sources automatically', async () => {
+  const latest = {project_id:'a', literature:{matched_at:null,documents:[{doc_id:'new'}]}};
+  let posts = 0;
+  const state = harness(['runLiteratureMatch'], {
+    setTimeout: (callback) => callback(),
+    pharmaTranslatorApi: {
+      matchLiterature: async () => { posts++; throw busy(uploading); },
+      literatureStatus: async () => {
+        assert.equal(state.literatureUploading.value,true);
+        return envelope({operation:null});
+      },
+      get: async () => envelope(latest),
+    },
+  });
+  await state.runLiteratureMatch();
+  assert.equal(state.project.value, latest);
+  assert.equal(posts,1);
+  assert.equal(state.literatureUploading.value,false);
+  assert.match(state.notices.at(-1)[0], /确认资料/);
+});
+
+test('no new result releases the controls and keeps unsaved reviews and knowledge bases', async () => {
+  const state = harness([], {
+    selectedKbIds: {value:['draft']},
+    setTimeout: callback => callback(),
+    pharmaTranslatorApi: {
+      literatureStatus: async () => envelope({operation:null}),
+      get: async () => envelope({project_id:'a',literature:{matched_at:'before'}}),
+    },
+  });
+  await state.followLiteratureOperation('a',1,matching);
+  assert.deepEqual(state.normalized,[]);
+  assert.deepEqual(state.selectedKbIds.value,['draft']);
+  assert.equal(state.literatureLevelDrafts.value.draft,'keep');
+  assert.equal(state.literatureMatching.value,false);
+  assert.equal(state.notices.at(-1)[1],'warning');
+});
+
+test('a match superseded by rework cannot update or unlock the next run in the same project', async () => {
+  const pending = deferred();
+  const state = harness(['runLiteratureMatch'], {
+    pharmaTranslatorApi:{matchLiterature: () => pending.promise},
+  });
+  const run = state.runLiteratureMatch();
+  state.resetLiteratureActivity();
+  state.literatureMatching.value = true;
+  pending.resolve(envelope(matchedProject));
+  await run;
+  assert.equal(state.literatureMatching.value,true);
+  assert.equal(state.normalized.length,0);
+  assert.equal(state.notices.length,0);
+});
+
+test('content approval omits the standalone results panel and keeps per-platform reviews, expert service and approvals', () => {
+  assert.doesNotMatch(pageSource, /kb-review-section|检索知识库并复核|runComplianceReview|pollReviewProgress|complianceKbIds/);
+  const panel = pageSource.slice(pageSource.indexOf('id="approval-step"'));
+  assert.doesNotMatch(panel, /content-compliance-results|<h4>合规过滤结果<\/h4>|全部平台.*正文与合规详情/);
+  assert.match(panel, /group\.channel }} · 正文与合规详情[\s\S]*中睿合规专家在线答疑[\s\S]*合规部人工确认[\s\S]*class="approval-grid"/);
+  assert.match(panel, /@click="submitFinalApprove"/);
+});
+
+test('selecting the content checklist focuses manual confirmation or approvals without submitting a review', async () => {
+  const anchors = [];
+  const state = harness(['selectAllBatchChecklist'], {
+    batchChecklistOptions: [{ key: 'tone' }, { key: 'claims' }],
+    batchChecklist: { value: [] },
+    contents: { value: [{ content_id: 'draft' }] },
+    scrollToAnchor: id => anchors.push(id),
+  });
+  await state.selectAllBatchChecklist();
+  assert.deepEqual(state.batchChecklist.value, ['tone', 'claims']);
+  state.contents.value = [];
+  await state.selectAllBatchChecklist();
+  assert.deepEqual(anchors, ['content-compliance-review', 'content-approvals']);
+  for (const id of anchors) assert.ok(pageSource.includes('id="' + id + '"'));
+});
+
+test('scene filtering still submits the selected local KB and model review and opens scene results', async () => {
+  const anchors = [];
+  const requests = [];
+  const state = harness(['runComplianceFilter'], {
+    kbOptions: { value: [{ title: '中睿医药商学院', value: 'academy' }] },
+    filterKbIds: { value: ['academy'] },
+    filterConfirmChecks: { value: ['existing'] },
+    scrollToAnchor: id => anchors.push(id),
+    pharmaTranslatorApi: {
+      async runComplianceFilter(id, input) {
+        requests.push([id, input]);
+        return envelope({ project_id: id, compliance_filter: { samples: [{source: 'scene'}] } });
       },
     },
   });
-  await state.pollReviewProgress('a', 1);
-  await state.pollReviewProgress('a', 1);
-  assert.equal(calls, 2);
-  assert.equal(state.reviewProgress.value.running, true);
-});
-
-test('late progress from a finished review does not replace a newer review', async () => {
-  const oldResponse = deferred();
-  const newResponse = deferred();
-  let calls = 0;
-  const state = harness(['pollReviewProgress'], {
-    complianceReviewing: { value: true },
-    pharmaTranslatorApi: {
-      complianceReviewProgress: () => ++calls === 1 ? oldResponse.promise : newResponse.promise,
-    },
-  });
-  const oldTask = state.pollReviewProgress('a', 1);
-  state.reviewProgressVersion += 1;
-  const newTask = state.pollReviewProgress('a', 1);
-  assert.equal(calls, 2);
-  const expected = { running: true, logs: ['Current review'] };
-  newResponse.resolve(envelope(expected));
-  await newTask;
-  oldResponse.resolve(envelope({ running: false, logs: ['Old review'] }));
-  await oldTask;
-  assert.equal(state.reviewProgress.value, expected);
-  assert.equal(state.reviewProgressRequests.size, 0);
+  await state.runComplianceFilter();
+  assert.deepEqual(JSON.parse(JSON.stringify(requests)), [['a', {
+    kb_ids: ['academy'], kb_names: ['中睿医药商学院'], ai_search: true, inventory: [],
+  }]]);
+  assert.deepEqual(anchors, ['scene-filter-results']);
+  assert.equal(state.filterConfirmChecks.value.length, 0);
+  assert.equal(state.filterRunning.value, false);
 });
 
 test('channel validation rejects empty and oversized files before calling the API', async () => {
@@ -586,6 +702,55 @@ test('a recovered request without a new scan cannot trigger analysis', async () 
 });
 
 
+test('只补采未达标的社交平台，沿用原关键词并按缺额请求', async () => {
+  let request;
+  const state = competitorHarness(['scanCompetitors'], {
+    project: {value: {project_id: 'a', competitor: {scans: [
+      {scan_id: 'previous', keywords: ['睡眠体验'], brands: ['品牌']},
+    ]}}},
+    pharmaTranslatorApi: {
+      scanCompetitors: async (_, body) => {
+        request = body;
+        return envelope({project_id: 'a', competitor: {scans: [{scan_id: 'new', added: 4}]}});
+      },
+    },
+  });
+  assert.equal(await state.scanCompetitors(true, false, {platform: 'xiaohongshu', count: 54}), true);
+  assert.equal(request.one_click_supplement, true);
+  assert.equal(request.social_count, 54);
+  assert.deepEqual(Array.from(request.platforms), ['xiaohongshu']);
+  assert.deepEqual(Array.from(request.keywords), ['睡眠体验']);
+  assert.deepEqual(Array.from(request.brands), ['品牌']);
+});
+
+test('补分析保留人工勾选、优先级和已选原话，不启动采集', async () => {
+  const previous = {
+    incomplete_groups: ['竞品信号'],
+    gap_map: [{scene: '夜间困扰', item_ids: ['c1'], selected: false, priority: ''},
+              {scene: '工作', item_ids: ['c2'], selected: true, priority: 'P0'}],
+    user_voices: [{item_id:'c1'}, {item_id:'c2'}],
+  };
+  const recovered = {
+    gap_map: previous.gap_map.map((gap) => ({...gap, selected:true, priority:'P1'})),
+    user_voices: previous.user_voices,
+  };
+  const state = competitorHarness(['analyzeCompetitors'], {
+    project: {value: {project_id: 'a', competitor: {analysis: previous}}},
+    competitorVoiceImports: {value: ['c2']}, competitorOurPrice: {value: ''},
+    competitorGaps: {value: recovered.gap_map}, competitorAnalysis: {value: recovered},
+    activeStep: {value:4}, competitorPreviewId: {value:''}, prepareGapSelection() {},
+    pharmaTranslatorApi: {
+      analyzeCompetitors: async () => envelope({project_id:'a', competitor:{analysis: recovered}}),
+    },
+  });
+  assert.equal(await state.analyzeCompetitors(), true);
+  assert.deepEqual(recovered.gap_map, previous.gap_map);
+  assert.deepEqual(Array.from(state.competitorVoiceImports.value), ['c2']);
+  state.readOnly.value = true;
+  assert.equal(await state.analyzeCompetitors(), false);
+  assert.equal(state.normalized.length, 1);
+});
+
 test('analysis without a verified new gap keeps prior selections and voice imports', async () => {
   const original = {
     project_id: 'a',
@@ -636,10 +801,65 @@ test('analysis without a verified new gap keeps prior selections and voice impor
 
 test('literature restrictions remain unselectable after removal of the scene evidence gate', () => {
   assert.doesNotMatch(pageSource, /openLiteratureRetryFromEvidenceGate/);
-  assert.match(pageSource, /claim\.restrictive_audience \|\| effectiveLevel\(claim\) === 'none'/);
+  assert.match(pageSource, /:disabled="literatureBusy \|\| !canAcceptLiteratureClaim\(claim\)"/);
   assert.match(pageSource, /限制性提示（不作为适用人群）/);
 });
 
+
+test('literature selection, copy and signoff exclude restrictions even with stale selections', async () => {
+  const { computed, reactive } = await import('vue');
+  const restriction = reactive({
+    claim_id: 'F17', restrictive_audience: true, accepted: true,
+    evidence_level: 'weak', citations: [{ excerpt: '孕妇慎用' }],
+  });
+  const rows = reactive([
+    restriction,
+    { ...restriction, claim_id: 'F18', evidence_level: 'strong' },
+    { claim_id: 'F21', evidence_level: 'weak', citations: [{ excerpt: '成年人' }] },
+    { claim_id: 'F22', evidence_level: 'weak', citations: [], source_text: '说明书原文' },
+    { claim_id: 'F23', evidence_level: 'none', citations: [{ excerpt: '未核实' }] },
+  ]);
+  let submitted;
+  let copied;
+  const state = {
+    computed,
+    readOnly: { value: false }, currentStep: { value: 3 }, activeStep: { value: 3 },
+    literatureClaims: { value: rows }, visibleLiteratureClaims: { value: rows },
+    literatureLevelDrafts: { value: {} }, legacyLeafletNotes: { value: null },
+    literatureMatched: { value: true }, literatureSourcesLocked: { value: false },
+    literatureKbChanged: { value: false }, literatureBusy: { value: true },
+    literatureSigner: { value: { name: '复核员', title: '医学部' } },
+    literatureSignerQualified: { value: true }, literatureChecklistDone: { value: true },
+    literatureChecklist: { value: {} }, project: { value: {} },
+    runAction: async (_, payload) => { submitted = payload.claims; },
+    formatClaimsWithFootnotes: (items) => { copied = items; return '卖点'; },
+    copyToClipboard: async () => true, notify() {},
+  };
+  const fragment = [
+    ...['claimFromLeaflet', 'claimHasEvidence', 'literatureCitations', 'confirmLiterature', 'copyLiteratureClaims']
+      .map((name) => functions.get(name)),
+    script.slice(script.indexOf('function literatureClaimDisplayText('), script.indexOf('const batchChannelOptions =')),
+    'globalThis.review = { acceptedLiteratureCount, canConfirmLiterature };',
+  ].join('\n');
+  vm.runInNewContext(ts.transpileModule(fragment, { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText, state);
+  assert.equal(state.autoAcceptLiteratureClaims(), 2);
+  assert.deepEqual(rows.map((row) => row.accepted), [false, false, true, true, false]);
+  state.toggleAllClaimsAccepted();
+  restriction.accepted = true;
+  assert.equal(state.review.acceptedLiteratureCount.value, 0);
+  assert.equal(state.review.canConfirmLiterature.value, false);
+  state.toggleAllClaimsAccepted();
+  assert.deepEqual(rows.map((row) => row.accepted), [false, false, true, true, false]);
+  restriction.accepted = true;
+  rows[3].accepted = false;
+  await state.copyLiteratureClaims();
+  assert.equal(copied, undefined);
+  state.literatureBusy.value = false;
+  await state.copyLiteratureClaims();
+  assert.deepEqual(Array.from(copied, (row) => row.claim_id), ['F21']);
+  await state.confirmLiterature();
+  assert.deepEqual(Array.from(submitted, (row) => row.accepted), [false, false, true, false, false]);
+});
 
 test('literature presents only source matching and groups the review table by claim type', () => {
   const step = pageSource.slice(pageSource.indexOf('id="literature-step"'), pageSource.indexOf('id="competitor-step"'));
@@ -764,16 +984,19 @@ test('a matched project permits new sources, an empty KB choice and invalidates 
     script.indexOf('const evidenceSortRank:'));
   const model = {computed, project:ref({project_id:'a'}), currentStep:ref(3), readOnly:ref(false),
     literature:ref({matched_at:'matched',kb_ids:['one']}), selectedKbIds:ref(['one']),
-    actionLoading:ref(false), literatureMatching:ref(false), literatureUploading:ref(false)};
+    actionLoading:ref(false), openingProjectId:ref(''), literatureBusy:ref(false), literatureTier:ref('light')};
   vm.runInNewContext(ts.transpileModule(fragment, {compilerOptions:{target:ts.ScriptTarget.ES2022}}).outputText +
     '\nglobalThis.locked=literatureSourcesLocked;globalThis.kbChanged=literatureKbChanged;', model);
   assert.equal(model.locked.value, false);
   assert.equal(model.kbChanged.value, false);
+  model.literatureTier.value='standard';
+  assert.equal(model.kbChanged.value, true);
+  model.literatureTier.value='light';
   model.selectedKbIds.value=[];
   assert.equal(model.kbChanged.value, true);
-  model.literatureUploading.value=true;
+  model.literatureBusy.value=true;
   assert.equal(model.locked.value, true);
-  model.literatureUploading.value=false;
+  model.literatureBusy.value=false;
   model.currentStep.value=4;
   assert.equal(model.locked.value, true);
   const state=harness(['uploadLiterature','runLiteratureMatch'], {

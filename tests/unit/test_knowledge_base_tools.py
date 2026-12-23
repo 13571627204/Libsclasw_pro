@@ -785,8 +785,58 @@ async def test_import_attachment_requires_name_for_multiple_files(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_import_pdf_attachment_uses_document_parser(tmp_path):
+    path = tmp_path / "attachment"
+    path.write_bytes(b"%PDF-1.4")
+    helper = _make_kb_helper("kb-1", "Docs")
+    helper.kb.chunk_overlap = 0
+    reply = Reply(id="quoted", chain=[File(name="guide.PDF", file=str(path))])
+    context = _make_context([reply], _make_kb_manager(helper))
+
+    result = await KnowledgeBaseImportAttachmentTool().call(
+        context, knowledge_base="kb-1"
+    )
+
+    assert "sources/article.md" in result
+    helper.upload_document.assert_awaited_once_with(
+        file_name="guide.PDF",
+        file_content=b"%PDF-1.4",
+        file_type="pdf",
+        chunk_size=800,
+        chunk_overlap=0,
+    )
+    helper.import_wiki_sources.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_pdf_import_reports_no_text(tmp_path, monkeypatch):
+    from astrbot.core.exceptions import KnowledgeBaseUploadError
+    from astrbot.core.tools import knowledge_base_tools
+
+    path = tmp_path / "scan.pdf"
+    path.write_bytes(b"%PDF-1.4")
+    helper = _make_kb_helper("kb-1", "Docs")
+    helper.upload_document.side_effect = KnowledgeBaseUploadError(
+        stage="parsing", user_message="未能从文件中提取可索引文本。"
+    )
+    context = _make_context(
+        [File(name=path.name, file=str(path))], _make_kb_manager(helper)
+    )
+    log = MagicMock()
+    monkeypatch.setattr(knowledge_base_tools, "logger", log)
+
+    result = await KnowledgeBaseImportAttachmentTool().call(
+        context, knowledge_base="kb-1"
+    )
+
+    assert result == "error: Knowledge import failed: 未能从文件中提取可索引文本。"
+    log.error.assert_not_called()
+    helper.import_wiki_sources.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_import_attachment_rejects_unsupported_file_type(tmp_path):
-    """Reject attachments that are neither Markdown nor ZIP files."""
+    """Reject unsupported attachments before resolving the target."""
     helper = _make_kb_helper("kb-1", "Docs")
     manager = _make_kb_manager(helper)
     context = _make_context(
@@ -799,7 +849,10 @@ async def test_import_attachment_rejects_unsupported_file_type(tmp_path):
         knowledge_base="kb-1",
     )
 
-    assert result == "error: Only Markdown files and ZIP archives are supported."
+    assert (
+        result
+        == "error: Only PDF files, Markdown files and ZIP archives are supported."
+    )
     manager.get_kb.assert_not_awaited()
     helper.import_wiki_sources.assert_not_awaited()
 

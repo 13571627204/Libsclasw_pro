@@ -55,7 +55,7 @@ async def pharma_client(tmp_path):
     async def handle_api_error(_request: Request, exc: ApiError):
         return JSONResponse(
             status_code=exc.status_code,
-            content={"status": "error", "message": exc.message},
+            content={"status": "error", "message": exc.message, "data": exc.data},
         )
 
     transport = httpx.ASGITransport(app=app)
@@ -63,6 +63,28 @@ async def pharma_client(tmp_path):
         transport=transport, base_url="http://testserver"
     ) as client:
         yield client, app
+
+
+@pytest.mark.asyncio
+async def test_footnote_links_read_only_the_current_owners_project(pharma_client, monkeypatch):
+    client, app = pharma_client
+    service = app.state.services.pharma_translator
+    project_id = "00000000-0000-0000-0000-000000000001"
+    uri = f"/api/v1/pharma-translator/projects/{project_id}/content-footnote-links"
+    missing = await client.get(uri)
+    assert missing.status_code == 422
+    assert "项目不存在或无权访问" in missing.json()["message"]
+    reads = []
+
+    def read(username, project_id):
+        reads.append((username, project_id))
+        return {"contents": [{"footnotes": [{"text": "说明书，第1页"}]}]}
+
+    monkeypatch.setattr(service, "_read_owned_project", read)
+    response = await client.get(uri)
+    assert response.status_code == 200
+    assert response.json()["data"] == []
+    assert reads == [("api-reviewer", project_id)]
 
 
 @pytest.mark.asyncio
@@ -340,6 +362,31 @@ async def test_compliance_knowledge_base_route(pharma_client):
     assert data["builder"].startswith("中睿医药商学院")
     assert data["expert_sla_hours"] == 24
     assert len(data["replacements"]) == 7
+
+
+@pytest.mark.asyncio
+async def test_literature_operation_routes_only_report_current_project(pharma_client):
+    client, app = pharma_client
+    service = app.state.services.pharma_translator
+    created = await client.post(
+        "/api/v1/pharma-translator/analyze",
+        data={"manual_text": LEAFLET_TEXT},
+        files={"file": ("leaflet.png", _png_bytes(), "image/png")},
+    )
+    project_id = created.json()["data"]["project_id"]
+    path = f"/api/v1/pharma-translator/projects/{project_id}"
+    status = path + "/literature/status"
+    with service._literature_operation("api-reviewer", project_id, "upload"):
+        expected = (await client.get(path)).json()["data"]["literature_operation"]
+        assert expected["kind"] == "upload"
+        assert (await client.get(status)).json()["data"] == {"operation": expected}
+        busy = await client.post(path + "/literature/match", json={})
+        assert busy.status_code == 409
+        assert busy.json()["data"]["literature_operation"] == expected
+    with service._literature_operation("another-user", project_id):
+        assert (await client.get(status)).json()["data"] == {"operation": None}
+        assert "literature_operation" not in (await client.get(path)).json()["data"]
+    assert (await client.get(status.replace(project_id, "0" * 36))).status_code == 422
 
 
 @pytest.mark.asyncio

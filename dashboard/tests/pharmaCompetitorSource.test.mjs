@@ -20,6 +20,37 @@ new Function("exports", compile(await read("utils/competitorSource.ts")))(
   sources,
 );
 const { platformSource, sourceContext } = sources;
+
+test("按平台汇总采集过程，社交只补缺额，已恢复的备用搜索不触发补采", () => {
+  const groups = sources.groupScanNotices([
+    "淘宝/天猫搜索暂时不可用（301），已切换备用搜索。",
+    "抖音实际采集 0 条，目标 100 条。",
+    "抖音搜索：采集服务连接中断",
+    "小红书实际采集 46 条，目标 100 条。",
+    "小红书评论（5 次）：请求超时",
+    "京东商品评论（4 次）：请求超时",
+    "采集已到时限",
+  ], {
+    mode: "justone", platforms: ["douyin", "xiaohongshu", "taobao", "jd"],
+    social_count: 100, ecommerce_count: 10,
+    keyword_counts: [
+      { platform: "xiaohongshu", count: 42 },
+      { platform: "xiaohongshu", count: 4 },
+      { platform: "taobao", count: 10 },
+      { platform: "jd", count: 10 },
+    ],
+  });
+  assert.equal(groups.length, 5);
+  assert.match(groups[0].title, /抖音 · 0 \/ 100 条/);
+  assert.equal(groups[0].details.length, 2);
+  assert.deepEqual(groups[0].retry, { platform: "douyin", count: 100 });
+  assert.deepEqual(groups[1].retry, { platform: "xiaohongshu", count: 54 });
+  assert.match(groups[1].details[1], /5 次/);
+  assert.match(groups[2].title, /已切换备用搜索/);
+  assert.equal(groups[2].retry, undefined);
+  assert.deepEqual(groups[3].retry, { platform: "jd", count: 10 });
+  assert.equal(groups[4].title, "采集已到时限");
+});
 async function loadComponent(name) {
   const { descriptor } = parse(await read(`components/pharma/${name}.vue`));
   const component = {};

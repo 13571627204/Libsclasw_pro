@@ -123,6 +123,11 @@ export interface PharmaUserVoice {
 }
 
 export interface PharmaSceneCandidate {
+  generation_mode?: "competitor_feedback" | "competitor_analysis";
+  analysis_basis?: string;
+  analysis_theme?: string;
+  analysis_sources?: Array<{ item_id: string; platform?: string; kind?: string; url?: string }>;
+  generation_version?: number;
   scene_id: string;
   scene_no?: string;
   title: string;
@@ -425,6 +430,12 @@ export interface PharmaLiteratureDocument {
   chunk_count?: number;
 }
 
+export interface PharmaLiteratureOperation {
+  kind: "match" | "upload";
+  stage: string;
+  started_at: string;
+}
+
 export interface PharmaLiteratureState {
   documents: PharmaLiteratureDocument[];
   kb_ids: string[];
@@ -650,7 +661,14 @@ export interface FilterMandatoryRecord {
 
 export interface FilterSample {
   content_id: string;
-  source: "inventory" | "competitor" | string;
+  source: "scene" | "inventory" | "competitor" | string;
+  scene_id?: string;
+  scene_no?: string;
+  scene_title?: string;
+  verified_claims?: Array<{ claim_no?: string; text: string }>;
+  talk_tracks?: PharmaSceneCandidate["talk_tracks"];
+  model_reviewed?: boolean;
+  kb_refs?: string[];
   platform: string;
   channel?: string;
   title: string;
@@ -696,6 +714,9 @@ export interface ComplianceFilterState {
   product_type?: string;
   basis?: string;
   samples: FilterSample[];
+  scene_count?: number;
+  scene_scan_required?: boolean;
+  excluded_scene_ids?: string[];
   inventory: FilterInventoryItem[];
   risks: ComplianceRisk[];
   summary: { pass?: number; caution?: number; blocked?: number };
@@ -706,7 +727,7 @@ export interface ComplianceFilterState {
   disposals: FilterDisposal[];
   mandatory_elements: FilterMandatoryRecord[];
   inventory_digest?: string;
-  kb_hits: Array<{ kb_name?: string; doc_name?: string; score?: number; excerpt?: string }>;
+  kb_hits: Array<{ kb_ref?: string; kb_name?: string; doc_name?: string; score?: number; excerpt?: string }>;
   ai_review: ComplianceAiReview | null;
   cross_validation: ComplianceCrossValidation | null;
   rx_patient_only?: boolean;
@@ -1024,6 +1045,7 @@ export interface CompetitorGap {
 export interface CompetitorAnalysis {
   local_review?: boolean;
   incomplete_groups?: string[];
+  group_errors?: Record<string, string>;
   scene_saturation?: Array<{
     scene: string;
     coverage: number;
@@ -1126,6 +1148,7 @@ export interface CompetitorAnalysis {
 export interface CompetitorState {
   excluded_ids?: string[];
   analysis_preserved?: boolean;
+  retry_errors?: string[];
   mode: CompetitorMode | "";
   platforms: string[];
   keywords: string[];
@@ -1232,6 +1255,7 @@ export interface PharmaProject {
     analyzed_at: string;
     source: string;
   };
+  scene_generation?: { version?: number; count?: number; analysis_count?: number; generated_at?: string };
   scene_prerequisites?: {
     profile_ready: boolean;
     competitor_ready: boolean;
@@ -1257,10 +1281,21 @@ export interface PharmaProject {
   user_voices_pool?: PharmaUserVoice[];
   claims?: PharmaClaim[];
   literature?: PharmaLiteratureState;
+  literature_operation?: PharmaLiteratureOperation;
+  literature_upload_failures?: Array<{ filename: string; reason: string }>;
   literature_claims?: PharmaLiteratureClaim[];
   unusable_claims?: PharmaUnusableClaim[];
   literature_signoff?: PharmaLiteratureSignoff | null;
   contents?: PharmaContent[];
+  copy_filter_log?: Array<{
+    content_id: string;
+    field: string;
+    original: string;
+    replacement: string;
+    rule_id: string;
+    message: string;
+    suggestion: string;
+  }>;
   content_batch?: ContentBatch | null;
   compliance?: {
     status?: string;
@@ -1508,6 +1543,13 @@ export const pharmaTranslatorApi = {
     );
   },
 
+  literatureStatus(projectId: string) {
+    return apiV1Client.get<Envelope<{ operation: PharmaLiteratureOperation | null }>>(
+      `/pharma-translator/projects/${projectId}/literature/status`,
+      { timeout: 15000 },
+    );
+  },
+
   uploadLiterature(
     projectId: string,
     payload: { docKind: string; files: File[] },
@@ -1532,7 +1574,7 @@ export const pharmaTranslatorApi = {
     projectId: string,
     payload: { kbIds?: string[]; kbNames?: string[]; tier?: LiteratureTier },
   ) {
-    // 大文档需要排队分批处理。断线时由页面按 matched_at 轮询，避免误用其他更新。
+    // 连接中断后只查询运行状态和结果，不重发匹配请求。
     return apiV1Client.post<Envelope<PharmaProject>>(
       '/pharma-translator/projects/' + projectId + '/literature/match',
       {
@@ -1559,10 +1601,10 @@ export const pharmaTranslatorApi = {
     });
   },
 
-  /** @deprecated 废弃接口：用户声音导入功能已从界面移除，当前无任何页面调用。 */
+  /** 在场景生成阶段补充带出处的原始评论。 */
   importUserVoices(
     projectId: string,
-    voices: Array<{ text: string; source: string }>,
+    voices: Array<{ text: string; source: string; platform?: string }>,
   ) {
     return apiV1Client.post<Envelope<PharmaProject>>(
       `/pharma-translator/projects/${projectId}/user-voices`,
@@ -1634,7 +1676,7 @@ export const pharmaTranslatorApi = {
       apiV1Client.post<Envelope<PharmaProject>>(
         `/pharma-translator/projects/${projectId}/content-batch/generate`,
         payload,
-        // 30-50 条按渠道分批并发生成，最长可达数轮模型调用
+        // 按所选渠道和总数分批并发生成，最长可达数轮模型调用
         { timeout: 900000 },
       ),
     );
@@ -1702,36 +1744,6 @@ export const pharmaTranslatorApi = {
     );
   },
 
-  runComplianceReview(
-    projectId: string,
-    payload: { kbIds?: string[]; kbNames?: string[]; aiSearch?: boolean },
-  ) {
-    return withProjectRecovery(projectId, 600000, () =>
-      apiV1Client.post<Envelope<PharmaProject>>(
-        `/pharma-translator/projects/${projectId}/compliance/review`,
-        {
-          kb_ids: payload.kbIds || [],
-          kb_names: payload.kbNames || [],
-          ai_search: payload.aiSearch ?? true,
-        },
-        { timeout: 600000 },
-      ),
-    );
-  },
-
-  complianceReviewProgress(projectId: string) {
-    return apiV1Client.get<
-      Envelope<{
-        running: boolean;
-        started_at: number | null;
-        logs: { t: number; message: string }[];
-        streams: Record<string, string>;
-      }>
-    >(`/pharma-translator/projects/${projectId}/compliance/review/progress`, {
-      timeout: 10000,
-    });
-  },
-
   runComplianceFilter(
     projectId: string,
     payload: {
@@ -1793,10 +1805,10 @@ export const pharmaTranslatorApi = {
     );
   },
 
-  exportDelivery(projectId: string) {
-    return apiV1Client.get(
-      `/pharma-translator/projects/${projectId}/delivery.json`,
-      { responseType: "blob" },
+  contentFootnoteLinks(projectId: string, signal?: AbortSignal) {
+    return apiV1Client.get<Envelope<string[]>>(
+      `/pharma-translator/projects/${projectId}/content-footnote-links`,
+      { signal, timeout: 12000 },
     );
   },
 

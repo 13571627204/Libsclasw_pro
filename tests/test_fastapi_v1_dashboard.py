@@ -1695,6 +1695,56 @@ async def test_v1_create_standalone_provider_matches_dashboard_alias_capability(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("url", "expected_status"),
+    [
+        ("/api/v1/provider-sources/models", 400),
+        ("/api/v1/provider-sources/openai-source/models", 400),
+        ("/api/config/provider_sources/models", 200),
+    ],
+)
+async def test_provider_source_models_handles_upstream_auth_error(
+    asgi_client, fake_core_lifecycle, monkeypatch, url, expected_status
+):
+    from openai import _base_client
+
+    from astrbot.core.provider.sources.openai_source import ProviderOpenAIOfficial
+
+    http = getattr(_base_client, "httpx2", getattr(_base_client, "httpx", httpx))
+    source = fake_core_lifecycle.astrbot_config["provider_sources"][0]
+    source.update(provider="moonshot", key=["", "${TEST_MOONSHOT_KEY}"])
+    monkeypatch.setenv("TEST_MOONSHOT_KEY", " sample-key ")
+    monkeypatch.setattr(
+        fake_core_lifecycle.provider_manager,
+        "dynamic_import_provider",
+        lambda _: None,
+        raising=False,
+    )
+    requests = []
+
+    async def respond(request):
+        requests.append(request)
+        return http.Response(401, json={"error": {"message": "rejected sample-key"}})
+
+    client = http.AsyncClient(transport=http.MockTransport(respond))
+    monkeypatch.setattr(
+        ProviderOpenAIOfficial, "_create_http_client", lambda self, config: client
+    )
+    response = await asgi_client.get(
+        url, params={"source_id": source["id"]}, headers=_jwt_headers()
+    )
+    assert response.status_code == expected_status
+    assert response.json()["status"] == "error"
+    assert "401" in response.json()["message"]
+    assert "API Key" in response.json()["message"]
+    assert "sample-key" not in response.text
+    assert len(requests) == 1
+    assert requests[0].headers["authorization"] == "Bearer sample-key"
+    assert source["key"] == ["", "${TEST_MOONSHOT_KEY}"]
+    assert client.is_closed
+
+
+@pytest.mark.asyncio
 async def test_v1_safe_provider_routes_accept_slash_ids(
     asgi_client: httpx.AsyncClient,
     fake_core_lifecycle,

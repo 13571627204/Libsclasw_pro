@@ -123,6 +123,30 @@ def test_create_http_client_falls_back_to_global_httpx_module(monkeypatch):
     assert captured["httpx_module"] is openai_source_module.httpx
 
 
+def test_moonshot_requires_nonblank_key():
+    with pytest.raises(ValueError, match="Moonshot.*API Key"):
+        _make_provider({"provider": "moonshot", "key": [" ", ""]})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("error", "hint"),
+    [(TimeoutError(), "超时"), (ConnectionResetError(), "网络")],
+)
+async def test_get_models_reports_network_errors_after_retries(
+    monkeypatch, error, hint
+):
+    from unittest.mock import AsyncMock
+
+    monkeypatch.setattr(request_retry, "REQUEST_RETRY_ATTEMPTS", 1)
+    provider = ProviderOpenAIOfficial.__new__(ProviderOpenAIOfficial)
+    provider.client = SimpleNamespace(
+        models=SimpleNamespace(list=AsyncMock(side_effect=error))
+    )
+    with pytest.raises(ValueError, match=hint):
+        await provider.get_models()
+
+
 @pytest.mark.asyncio
 async def test_get_models_retries_transient_request_error(monkeypatch):
     monkeypatch.setattr(request_retry, "REQUEST_RETRY_WAIT_MIN_S", 0)

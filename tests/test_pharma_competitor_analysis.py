@@ -2,9 +2,11 @@ import json
 from copy import deepcopy
 from types import SimpleNamespace
 
+import httpx
 import pytest
 
 from astrbot.dashboard.services import pharma_competitor_report as report
+from astrbot.dashboard.services import pharma_translator_service as translator
 from astrbot.dashboard.services.pharma_translator_service import PharmaTranslatorService
 from tests.pharma_fixtures import _feedback_project
 from tests.test_pharma_workflow import (
@@ -93,6 +95,186 @@ async def test_gap_generation_receives_completed_scan_analysis(tmp_path, monkeyp
     result = await service.analyze_competitors("workflow-user", project["project_id"])
     assert len(calls) == 5 and calls[-1][0]
     assert result["competitor"]["analysis"]["gap_map"]
+
+
+def _verified_output():
+    output = _competitor_analysis_output()
+    output["gap_map"] = [{
+        "scene": "夜间困扰",
+        "evidence": "半夜醒来",
+        "opportunity": "核对竞品是否回复",
+        "item_ids": ["c003", "c001"],
+    }]
+    output["competitor_signals"] = [
+        {"signal": "已提及夜间困扰", "item_ids": ["c001"]}
+    ]
+    return output
+
+
+@pytest.mark.asyncio
+async def test_competitor_recovers_empty_or_interrupted_stream_and_keeps_valid_gaps(
+    tmp_path, monkeypatch, caplog
+):
+    monkeypatch.setattr(translator, "COMPETITOR_ANALYSIS_RETRY_DELAY", 0)
+    service = PharmaTranslatorService(tmp_path)
+    project = await _competitor_project(service, monkeypatch)
+    output = _verified_output()
+    output["gap_map"].insert(0, {**output["gap_map"][0], "evidence": "编造的反馈"})
+    provider = _ConcurrentCompetitorProvider(output)
+    image = _ConcurrentCompetitorProvider({}, provider_id="nano-banana-pro")
+    streams = []
+
+    async def stream(**kwargs):
+        streams.append(kwargs["max_tokens"])
+        if kwargs["max_tokens"] == 1600:
+            yield SimpleNamespace(is_chunk=True, completion_text="")
+            return
+        raise httpx.ReadError("private/request")
+
+    provider.text_chat_stream = stream
+    _attach_models(service, [image, provider], current=image)
+    result = await service.analyze_competitors("workflow-user", project["project_id"])
+    analysis = result["competitor"]["analysis"]
+    assert not image.calls and len(streams) == len(provider.calls) == 5
+    assert not analysis.get("incomplete_groups") and not analysis.get("local_review")
+    assert [gap["evidence"] for gap in analysis["gap_map"]] == ["半夜醒来"]
+    assert "private/request" not in caplog.text
+    assert "scan_analysis" not in json.loads(provider.calls[-1]["prompt"])
+
+
+@pytest.mark.asyncio
+async def test_competitor_retries_only_missing_groups_and_saves_partial_progress(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(translator, "COMPETITOR_ANALYSIS_RETRY_DELAY", 0)
+    service = PharmaTranslatorService(tmp_path)
+    project = await _competitor_project(service, monkeypatch)
+    provider = _ConcurrentCompetitorProvider(_verified_output())
+    _attach_models(service, [provider], current=provider)
+    failing = {800, 1000, 1600, 3200}
+    attempts = []
+
+    async def respond(**kwargs):
+        tokens = kwargs["max_tokens"]
+        attempts.append(tokens)
+        if tokens in failing:
+            raise httpx.ConnectError("private/provider")
+        return SimpleNamespace(completion_text=json.dumps(provider.output))
+
+    provider.text_chat = respond
+
+    async def analyze(price=None):
+        attempts.clear()
+        result = await service.analyze_competitors(
+            "workflow-user", project["project_id"], our_price=price
+        )
+        return result["competitor"]
+
+    initial = await analyze()
+    assert len(attempts) == 10
+    # 这个小样本中夜间话题已高覆盖，本地也不应编造缺口。
+    assert not initial["analysis"]["gap_map"]
+    assert not service._scene_prerequisites(
+        service._read_owned_project("workflow-user", project["project_id"])
+    )["competitor_ready"]
+    assert len(initial["analysis"]["group_errors"]) == 5
+    assert "private/provider" not in json.dumps(initial)
+    failing.clear()
+    failing.update({800, 3200})
+    partial = await analyze()
+    assert len(attempts) == 7
+    assert partial["analysis"]["incomplete_groups"] == ["缺口地图", "竞品信号"]
+    assert partial["analysis"]["gap_map"] == initial["analysis"]["gap_map"]
+    assert partial["analysis"]["user_voices"]
+    assert (await analyze())["analysis_preserved"]
+    assert attempts == [800, 800, 3200, 3200]
+    failing.remove(3200)
+    verified = await analyze()
+    assert attempts == [800, 800, 3200]
+    assert not verified["analysis"].get("local_review")
+    assert verified["analysis"]["incomplete_groups"] == ["竞品信号"]
+    failing.clear()
+    completed = await analyze()
+    assert attempts == [800]
+    assert completed["analysis"]["gap_map"] == verified["analysis"]["gap_map"]
+    assert not completed["analysis"].get("incomplete_groups")
+    assert not completed["analysis"].get("group_errors")
+    assert completed["items"] == initial["items"]
+    assert completed["scans"] == initial["scans"]
+    failing.add(800)
+    await analyze()
+    failing.clear()
+    await analyze("88")
+    assert len(attempts) == 5
+
+
+@pytest.mark.asyncio
+async def test_justone_competitor_recovers_all_five_groups_with_third_text_model(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(translator, "COMPETITOR_ANALYSIS_RETRY_DELAY", 0)
+    service = PharmaTranslatorService(tmp_path)
+    project = await _competitor_project(service, monkeypatch)
+    project_id = project["project_id"]
+
+    async def collect(*args, **kwargs):
+        return [
+            {
+                "platform": "jd" if i < 20 else "taobao" if i < 28 else "xiaohongshu",
+                "kind": "product" if i < 10 or 20 <= i < 28 else "review" if i < 20 else "post",
+                "ref_id": str(i + 1),
+                "text": f"睡眠体验分享 {i}",
+                "price": 38.0 if i < 10 or 20 <= i < 28 else None,
+            }
+            for i in range(72)
+        ], []
+
+    monkeypatch.setattr(translator.pharma_competitor, "collect_justone", collect)
+    service.commerce_api.save({"just_api_key": "fixture"})
+    await service.scan_competitors(
+        "workflow-user", project_id, mode="justone", platforms=["xiaohongshu", "taobao", "jd"],
+        keywords=["睡眠体验"],
+    )
+    failures = [
+        _ConcurrentCompetitorProvider(
+            {}, provider_id=f"model-{code}",
+            failure=httpx.HTTPStatusError(
+                "temporary", request=httpx.Request("POST", "https://example.invalid"),
+                response=httpx.Response(code),
+            ),
+        )
+        for code in [429, 503]
+    ]
+    output = _verified_output()
+    output["price_tiers"] = [{"price": "38", "item_ids": ["c004"]}]
+    output["sample_assessment"] = {"sufficient": True, "note": "核对样本"}
+    output["content_heatmap"] = [{"theme": "夜间困扰", "item_ids": ["c001"]}]
+    fallback = _ConcurrentCompetitorProvider(output, provider_id="available")
+    _attach_models(service, [*failures, fallback])
+    result = await service.analyze_competitors("workflow-user", project_id)
+    competitor = result["competitor"]
+    assert len(competitor["items"]) == 75
+    assert len(fallback.calls) == 5
+    assert not competitor["analysis"].get("incomplete_groups")
+    assert competitor["analysis"]["price_bands"]["count"] == 18
+    assert competitor["analysis"]["gap_map"][0]["evidence"] == "半夜醒来"
+
+
+@pytest.mark.asyncio
+async def test_competitor_quota_error_stops_provider_and_falls_back(tmp_path, monkeypatch):
+    service = PharmaTranslatorService(tmp_path)
+    project = await _competitor_project(service, monkeypatch)
+    quota = httpx.HTTPStatusError(
+        "insufficient_quota", request=httpx.Request("POST", "https://example.invalid"),
+        response=httpx.Response(429),
+    )
+    blocked = _ConcurrentCompetitorProvider({}, provider_id="blocked", failure=quota)
+    fallback = _ConcurrentCompetitorProvider(_verified_output(), provider_id="fallback")
+    _attach_models(service, [blocked, fallback], current=blocked)
+    result = await service.analyze_competitors("workflow-user", project["project_id"])
+    assert len(blocked.calls) == 2
+    assert len(fallback.calls) == 5
+    assert not result["competitor"]["analysis"].get("incomplete_groups")
 
 
 def _post(item_id, platform, ref_id):

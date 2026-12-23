@@ -13,7 +13,7 @@ const compiled = ts.transpileModule(source, {
     target: ts.ScriptTarget.ES2022,
   },
 }).outputText;
-const { formatClaimsWithFootnotes, contentWithFootnotes, groupLiteratureClaims, leafletFootnotes, mergePageLabels } =
+const { formatClaimsWithFootnotes, contentWithFootnotes, displayFootnotes, groupLiteratureClaims, leafletFootnotes, mergePageLabels } =
   await import(
     "data:text/javascript;base64," + Buffer.from(compiled).toString("base64")
   );
@@ -137,6 +137,50 @@ test("copying content attaches claim links and traceable footnotes automatically
   assert.match(text, /F01 原文卖点1\[1\]/);
   assert.match(text, /F02 原文卖点2\[1\]/);
   assert.match(text, /参考文献\n\[1\] 产品文献/);
+});
+
+test("unverified URLs are removed from the label and copy without renumbering sources", () => {
+  const broken = "https://doi.org/10.1000/unavailable";
+  const working = "https://pubmed.ncbi.nlm.nih.gov/1234/";
+  const content = {
+    body: "稿件",
+    footnotes: [
+      {index: 1, claim_no: "F09", text: "说明书，第1页"},
+      {index: 2, claim_no: "F09", text: "文献，第3页，DOI:10.1000/unavailable，" + broken, url: broken},
+      {index: 3, text: broken, url: broken},
+      {index: 4, claim_no: "F09", text: "研究，" + working, url: working},
+      {index: 5, text: "旧资料，https://old.invalid/dead"},
+      {index: 6, text: "旧链接，javascript:void(0)", url: "javascript:void(0)"},
+    ],
+  };
+  const before = JSON.stringify(content);
+  const verified = new Set([working, "javascript:void(0)"]);
+  const notes = displayFootnotes(content, verified);
+  assert.deepEqual(notes.map(n => n.index), [1, 2, 4, 5, 6]);
+  assert.deepEqual(notes.filter(n => n.url).map(n => n.url), [working]);
+  assert.deepEqual(notes.map(n => n.text), ["说明书，第1页", "文献，第3页，DOI:10.1000/unavailable", "研究", "旧资料", "旧链接"]);
+  const copied = contentWithFootnotes(content, [], verified);
+  assert.match(copied, /F09\[1\]\[2\]\[4\]/);
+  assert.equal(copied.split(working).length, 2);
+  assert.doesNotMatch(copied, /doi\.org|javascript:|old\.invalid/);
+  assert.doesNotMatch(contentWithFootnotes(content, []), /https?:/);
+  assert.equal(JSON.stringify(content), before);
+  assert.equal(contentWithFootnotes({
+    body_with_footnotes: "历史正文\n\n参考文献：\n[1] 旧研究，" + broken,
+    footnotes: [{text: "旧研究", url: broken}],
+  }, []), "历史正文\n\n参考文献：\n[1] 旧研究");
+});
+
+test("legacy references never reintroduce an unverified link via the label or identifier", () => {
+  const url = "https://doi.org/10.1234/missing";
+  const draft = { body: "正文", claim_ids: ["c1"] };
+  const copy = source_label => contentWithFootnotes(draft, [claim("efficacy", 1, {
+    citations: [citation({source_label, reference_id: url, url})],
+  })]);
+  assert.equal(copy(url), "正文");
+  const text = copy("来源甲，" + url);
+  assert.match(text, /来源甲，第2页/);
+  assert.doesNotMatch(text, /https?:/);
 });
 
 test("saved legacy footnotes and bodies remain copyable without active literature claims", () => {

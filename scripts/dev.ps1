@@ -153,7 +153,7 @@ Set-Content -Path $BackendLog -Value ""
 $credentialPattern = '(?i)username|password'
 # Substring match on purpose: bare \bERROR\b would hide exception lines like
 # "ModuleNotFoundError: ..." that follow a Traceback header.
-$errorPattern = '(?i)error|exception|traceback|critical'
+$errorPattern = '(?i)\[(ERRO|CRIT)\]|error|exception|traceback|critical'
 
 $backend = New-Object System.Diagnostics.Process
 $backend.StartInfo.FileName = $BackendPython
@@ -170,6 +170,8 @@ $onBackendLine = {
     $line = $Event.SourceEventArgs.Data
     if ($null -eq $line) { return }
     Add-Content -Path $Event.MessageData.LogPath -Value $line
+    # SDK debug traces include exception names even for normal cancellation.
+    if ($line -match '\[DBUG\]') { return }
     if ($line -match $Event.MessageData.CredentialPattern) {
         Write-Host $line -ForegroundColor Green
     } elseif ($line -match $Event.MessageData.ErrorPattern) {

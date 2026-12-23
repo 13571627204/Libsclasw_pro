@@ -1,8 +1,9 @@
 from __future__ import annotations
 
 import pytest
+from pydantic import ValidationError
 
-from astrbot.dashboard.api.pharma_translator import router
+from astrbot.dashboard.api.pharma_translator import ContentBatchRequest, router
 from tests.test_pharma_translator_api import LEAFLET_TEXT, _png_bytes
 from tests.test_pharma_translator_api import pharma_client as _pharma_client
 
@@ -10,10 +11,18 @@ pharma_client = _pharma_client
 PREFIX = "/api/v1/pharma-translator"
 
 
+def test_content_batch_request_accepts_small_integer_counts_only():
+    assert ContentBatchRequest(channels=["视频号"], total=1).total == 1
+    assert ContentBatchRequest().channels is None
+    for total in [0, 51, 2.5, True, "3"]:
+        with pytest.raises(ValidationError):
+            ContentBatchRequest(channels=["视频号"], total=total)
+
+
 async def _create_project(client):
     response = await client.post(
         f"{PREFIX}/analyze",
-        data={"product_name": "示例产品", "manual_text": LEAFLET_TEXT},
+        data={"product_name": "示例产品", "manual_text": LEAFLET_TEXT.replace("强脑安神。", "强脑安神。用于虚烦不眠、惊悸多梦。")},
         files={"file": ("leaflet.png", _png_bytes(), "image/png")},
     )
     assert response.status_code == 200, response.text
@@ -598,3 +607,36 @@ async def test_scene_regeneration_keeps_editorial_choices_and_clears_receipt(
     assert saved["scene_confirmation"] is None
     assert saved["scenes_confirmed_at"] is None
     assert saved["scenes_confirmed_by"] is None
+
+
+@pytest.mark.asyncio
+async def test_analysis_without_comments_auto_generates_and_advances_to_compliance(pharma_client):
+    client, app = pharma_client
+    created = await _create_project(client)
+    service = app.state.services.pharma_translator
+    _seed_competitor(service, created)
+    directory, stored = service._read_owned_project_with_dir("api-reviewer", created["project_id"])
+    stored["competitor"]["items"] = [
+        {"item_id": "p", "kind": "product", "title": "虚烦不眠 用药限制", "platform": "jd"},
+        {"item_id": "q", "kind": "post", "title": "惊悸多梦的产品怎么用", "platform": "xiaohongshu"},
+    ]
+    stored["competitor"]["analysis"] = {
+        "gap_map": [{"gap_id": "G1", "scene": "特殊人群使用疑问", "item_ids": ["p"]}],
+        "content_heatmap": [{"theme": "用法用量", "item_ids": ["q"]}],
+    }
+    service._write_project(directory, stored)
+    base = f"{PREFIX}/projects/{created['project_id']}"
+    result = await client.post(
+        f"{base}/workflow/actions",
+        json={"action": "confirm_competitor", "data": {"gaps": [{"gap_id": "G1", "selected": True, "priority": "P0"}]}},
+    )
+    assert result.status_code == 200, result.text
+    project = result.json()["data"]
+    assert project["workflow"]["current_step"] == 5
+    assert project["scene_generation"]["analysis_count"] == len(project["scenes"]) == 2
+    assert all(s["selected"] and not s["user_voices"] for s in project["scenes"])
+    result = await client.post(f"{base}/scenes/confirm", json=_selected_payload(project, 2))
+    assert result.status_code == 200, result.text
+    confirmed = result.json()["data"]
+    assert confirmed["workflow"]["current_step"] == 6
+    assert len(confirmed["scene_confirmation"]["selected_scene_ids"]) == 2

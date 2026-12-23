@@ -13,6 +13,7 @@ from astrbot.dashboard.services import pharma_competitor
 from astrbot.dashboard.services.pharma_translator_service import (
     MAX_LITERATURE_DOC_BYTES,
     MAX_PDF_BYTES,
+    LiteratureBusyError,
     PharmaTranslatorError,
     PharmaTranslatorService,
 )
@@ -84,8 +85,8 @@ class CompetitorAnalyzeRequest(BaseModel):
 
 
 class ContentBatchRequest(BaseModel):
-    channels: list[str] = Field(default_factory=list, max_length=10)
-    total: int = Field(default=30, ge=10, le=50)
+    channels: list[str] | None = Field(default=None, max_length=10)
+    total: int = Field(default=30, ge=1, le=50, strict=True)
 
 
 class ContentChannelReworkRequest(BaseModel):
@@ -153,6 +154,10 @@ async def require_pharma_scope(request: Request) -> AuthContext:
 
 
 def _translate_error(exc: PharmaTranslatorError) -> ApiError:
+    if isinstance(exc, LiteratureBusyError):
+        return ApiError(
+            str(exc), status_code=409, data={"literature_operation": exc.operation}
+        )
     return ApiError(str(exc), status_code=exc.status_code)
 
 
@@ -318,6 +323,20 @@ async def analyze_channel_material(
     return ok(result)
 
 
+@router.get("/projects/{project_id}/literature/status")
+async def literature_status(
+    project_id: str,
+    auth: AuthContext = Depends(require_pharma_scope),
+    service: PharmaTranslatorService = Depends(get_service),
+):
+    try:
+        return ok(
+            await asyncio.to_thread(service.literature_status, auth.username, project_id)
+        )
+    except PharmaTranslatorError as exc:
+        raise _translate_error(exc) from exc
+
+
 @router.post("/projects/{project_id}/literature")
 async def upload_literature(
     project_id: str,
@@ -341,12 +360,14 @@ async def upload_literature(
         finally:
             await file.close()
     try:
-        result = await service.add_literature(
-            username=auth.username,
-            project_id=project_id,
-            files=payloads,
-            doc_kind=doc_kind,
-            failures=failures,
+        result = await _run_detached(
+            service.add_literature(
+                username=auth.username,
+                project_id=project_id,
+                files=payloads,
+                doc_kind=doc_kind,
+                failures=failures,
+            )
         )
     except PharmaTranslatorError as exc:
         raise _translate_error(exc) from exc
@@ -826,6 +847,18 @@ async def run_compliance_filter(
     except PharmaTranslatorError as exc:
         raise _translate_error(exc) from exc
     return ok(result)
+
+
+@router.get("/projects/{project_id}/content-footnote-links")
+async def content_footnote_links(
+    project_id: str,
+    auth: AuthContext = Depends(require_pharma_scope),
+    service: PharmaTranslatorService = Depends(get_service),
+):
+    try:
+        return ok(await service.content_footnote_links(auth.username, project_id))
+    except PharmaTranslatorError as exc:
+        raise _translate_error(exc) from exc
 
 
 @router.get("/projects/{project_id}/scene-content-links")

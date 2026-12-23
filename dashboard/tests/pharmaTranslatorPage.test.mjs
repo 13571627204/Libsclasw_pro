@@ -212,16 +212,17 @@ test("content plan uses confirmed claims, competitor analysis and channels with 
     pageSource.indexOf('<p class="competitor-meta">', pageSource.indexOf('<header class="batch-report-hero">')),
   );
   assert.match(summary, /已确认卖点、竞品分析与现有渠道/);
-  assert.doesNotMatch(summary, /scene_count|已确认场景/);
   assert.match(summary, /contentBatch\.gap_count\s*\}\}\s*个内容缺口/);
+  assert.doesNotMatch(summary, /scene_count|已确认场景/);
   assert.match(summary, /contentBatch\.topic_count\s*\}\}\s*个选题/);
-  assert.match(summary, /batchContentGroups\.length\s*\}\}\s*个平台/);
+  assert.match(summary, /contentBatch\.channels\.length\s*\}\}\s*个平台/);
   assert.doesNotMatch(summary, /覆盖一个月分发量/);
 });
 
-test("compliance filter exposes KB, model review, expert tickets and non-proxy sign-off", () => {
+test("scene filtering keeps KB, expert tickets and sign-off without a second manual review API", () => {
   assert.match(apiSource, /\/compliance\/knowledge-base/);
-  assert.match(apiSource, /\/compliance\/review/);
+  assert.match(apiSource, /\/compliance-filter\/run/);
+  assert.doesNotMatch(apiSource, /\/compliance\/review/);
   assert.match(apiSource, /expert-tickets/);
   assert.match(pageSource, /signer_name/);
   assert.match(pageSource, /citation_covered: true/);
@@ -270,14 +271,7 @@ test("dimension breakdown step is removed from the visible workflow", () => {
   assert.match(pageSource, /await loadHistory\(\)/);
   assert.match(pageSource, /产品档案已冻结，已进入文献来源/);
   assert.match(pageSource, /new Set\(\[2, 7, 8\]\)/);
-  for (const reason of [
-    "scene_too_formal",
-    "audience_mismatch",
-    "user_quote_unrealistic",
-    "unverified_claim_link",
-  ]) {
-    assert.match(pageSource, new RegExp(reason));
-  }
+  assert.doesNotMatch(pageSource, /sceneReworkReason|sceneReviewerName|sceneReviewChecks/);
 });
 
 test("workflow API keeps confirm_dimensions action for legacy payload compatibility", () => {
@@ -312,8 +306,8 @@ test("scene generation uses competitor evidence, deduplicated candidates, and re
   assert.match(apiSource, /generateScenes/);
   assert.match(apiSource, /scenes\/generate/);
   for (const marker of [
-    "场景生成 · 翻译引擎 + 真实评论驱动",
-    "竞品内容热度",
+    "根据竞品扫描结果自动生成生活场景",
+    "优先提取高赞反馈",
     "内容缺口",
     "信任锚",
     "入场信号",
@@ -324,32 +318,36 @@ test("scene generation uses competitor evidence, deduplicated candidates, and re
     "用户原话锚点",
     "真实评论",
     "候选场景",
-    "自动勾选证据与 6 条原话齐全的前 3 个",
-    "{{ MIN_SELECTED_SCENES }}—{{ MAX_SELECTED_SCENES }} 个",
-    "症状关键词解构",
-    "人群画像推演",
-    "医学术语翻译成内心独白",
-    "STEP 3 · 人工确认节点",
-    "市场部 / 品牌经理确认场景翻译",
-    "申请场景返工 / 重新翻译",
+    "自动勾选排名靠前的场景",
+    "竞品分析推导",
+    "匹配说明书与已验证功效",
+    "提取评论与扫描主题",
+    "核对情绪痛点与竞品缺口",
+    "反推种草内容与话术并去重",
+    "重新生成场景",
+    "确认重点场景，进入合规过滤",
   ]) {
     assert.ok(pageSource.includes(marker), marker);
   }
   assert.match(pageSource, /scene\.user_voices.*\.slice\(0, 6\)/);
-  assert.match(pageSource, /sceneCandidates\.some\(\(scene\) => scene\.selected && \(sceneVoiceCount\(scene\) < 6/);
-  assert.match(pageSource, /selectedSceneCount < MIN_SELECTED_SCENES/);
-  assert.match(pageSource, /selectedSceneCount > MAX_SELECTED_SCENES/);
-  assert.match(pageSource, /sceneReviewSignerReady/);
+  assert.match(pageSource, /sceneCandidates\.value\.filter\(sceneSelectable\)/);
+  assert.match(pageSource, /selectedSceneCount\.value < sceneSelectionMin\.value/);
+  assert.match(pageSource, /selectedSceneCount\.value > sceneSelectionMax\.value/);
+  assert.doesNotMatch(pageSource, /sceneReviewSignerReady|scene-review-signoff/);
   assert.match(pageSource, /verifiedSceneClaims/);
   assert.match(pageSource, /priority === 'P0'/);
   assert.match(pageSource, /违规警示/);
   assert.match(pageSource, /channelCategories = \["医院", "药店", "诊所", "药品零售商", "药品批发商"\]/);
 });
 
-test("delivery export is separate from draft keyword export", () => {
-  assert.match(apiSource, /delivery\.json/);
+test("release package is removed without affecting preview, keyword or approval exports", () => {
+  assert.doesNotMatch(apiSource, /delivery\.json|exportDelivery/);
+  assert.doesNotMatch(pageSource, /交付包|exportDelivery/);
   assert.match(pageSource, /导出草稿关键词 CSV/);
-  assert.match(pageSource, /:disabled="!isApproved"/);
+  assert.match(pageSource, /@click="openReportPreview"/);
+  for (const kind of ["approval-report.md", "approval.xlsx", "feishu-bitable.xlsx", "full-report.json"]) {
+    assert.ok(pageSource.includes("exportApproval('" + kind + "')"));
+  }
 });
 
 test("step 1 shows manufacturer fields and channels analysis card", () => {

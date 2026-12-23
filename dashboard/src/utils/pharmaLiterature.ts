@@ -72,7 +72,7 @@ export function mergePageLabels(labels: string[]) {
   });
 }
 
-function references(claims: ClaimReference[]) {
+function references(claims: ClaimReference[], availableUrls?: ReadonlySet<string>) {
   const sources = new Map<
     string,
     {
@@ -87,9 +87,14 @@ function references(claims: ClaimReference[]) {
   for (const claim of claims) {
     const ids = new Set<number>();
     for (const citation of claim.citations || []) {
-      const label = citation.source_label?.trim();
-      if (!label) continue;
+      const originalLabel = citation.source_label?.trim();
+      if (!originalLabel) continue;
       const url = /^https?:\/\//i.test(citation.url || "") ? citation.url : "";
+      const label = availableUrls ? referenceLabel(originalLabel, url) : originalLabel;
+      const referenceId = availableUrls
+        ? referenceLabel(citation.reference_id || "", url)
+        : citation.reference_id;
+      if (!label && !referenceId && !(url && availableUrls?.has(url))) continue;
       const key =
         citation.document_key ||
         citation.reference_id ||
@@ -115,9 +120,8 @@ function references(claims: ClaimReference[]) {
       }
       if (citation.doc_id) source.details.add("文档 " + citation.doc_id);
       if (citation.kb_id) source.details.add("知识库 " + citation.kb_id);
-      if (citation.reference_id && !label.includes(citation.reference_id))
-        source.details.add(citation.reference_id);
-      if (url) source.details.add(url);
+      if (referenceId && !label.includes(referenceId)) source.details.add(referenceId);
+      if (url && (!availableUrls || availableUrls.has(url))) source.details.add(url);
       ids.add(source.index);
     }
     byClaim.set(claim.claim_id, [...ids]);
@@ -199,26 +203,44 @@ export function formatClaimsWithFootnotes(
   return lines.join("\n");
 }
 
+// 历史脚注会在 text 里再次拼入 url。展示和复制时只对核验通过的链接提供入口。
+function referenceLabel(value: string, rawUrl = "") {
+  const text = rawUrl ? value.split(rawUrl).join("") : value;
+  return text.replace(/(?:https?:\/\/|www\.)[^\s，。；、]+/gi, "")
+    .replace(/[,，]\s*(?=[,，]|$)/g, "").replace(/^[,，]\s*/, "").trim();
+}
+
+export function displayFootnotes(content: PharmaContent, availableUrls: ReadonlySet<string>) {
+  return (content.footnotes || []).flatMap((note, position) => {
+    const raw = note.url?.trim() || "";
+    const url = /^https:\/\/[^\s/]+\//i.test(raw) && availableUrls.has(raw) ? raw : "";
+    const text = referenceLabel(note.text || "", raw) || referenceLabel(note.source_label || "", raw);
+    if (!text && !url) return [];
+    return [{ ...note, index: note.index || position + 1, text, url }];
+  });
+}
+
 export function contentWithFootnotes(
   content: PharmaContent,
   claims: PharmaLiteratureClaim[],
+  availableUrls: ReadonlySet<string> = new Set(),
 ) {
   const body = content.body || content.content || "";
   // Saved references belong to the generated content, including legacy claims
   // which may no longer be present in the active project's matching results.
-  const saved = (content.footnotes || []).filter((note) => note.text?.trim());
+  const saved = displayFootnotes(content, availableUrls);
   if (body && saved.length) {
     const links = new Map<string, number[]>();
-    const notes = saved.map((note, index) => {
+    const notes = saved.map((note) => {
       for (const number of note.claim_nos?.length
         ? note.claim_nos
         : [note.claim_no || ""]) {
         if (!number) continue;
         const indexes = links.get(number) || [];
-        indexes.push(index + 1);
+        indexes.push(note.index);
         links.set(number, indexes);
       }
-      return "[" + (index + 1) + "] " + note.text;
+      return "[" + note.index + "] " + [note.text, note.url].filter(Boolean).join("，");
     });
     const mapping = Array.from(
       links,
@@ -239,8 +261,9 @@ export function contentWithFootnotes(
       claim.citations?.some((citation) => citation.source_label?.trim()),
   );
   if (body && linked.length) {
-    const { notes, byClaim } = references(linked);
-    const links = linked.map(
+    const { notes, byClaim } = references(linked, availableUrls);
+    if (!notes.length) return body;
+    const links = linked.filter(claim => byClaim.get(claim.claim_id)?.length).map(
       (claim) =>
         claim.claim_no +
         " " +
@@ -257,5 +280,9 @@ export function contentWithFootnotes(
       notes.join("\n")
     );
   }
-  return content.body_with_footnotes || body;
+  const legacy = content.body_with_footnotes;
+  if (!legacy || (body && content.footnotes?.length)) return body;
+  return legacy.replace(/(\n参考文献[：:]?\s*)([\s\S]*)$/, (_, heading, notes) =>
+    heading + notes.split("\n").map((line: string) => referenceLabel(line)).join("\n"),
+  );
 }
